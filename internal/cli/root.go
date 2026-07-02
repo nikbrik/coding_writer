@@ -618,9 +618,14 @@ func retrieveRAGForChat(ctx context.Context, rt *runtime, input string, renderOn
 	stale, staleReason := store.IsStale(workspaceRoot)
 	searchCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	retrieval, err := store.Search(searchCtx, workspaceRoot, rag.DefaultStrategy, input, newRAGEmbedder(model), rag.DefaultSearchTopK)
+	var embedder rag.Embedder = newRAGEmbedder(model)
+	backend := ragBackendReady(ctx, model)
+	if backend.Ollama != "reachable" || !backend.ModelOK {
+		embedder = nil
+	}
+	retrieval, err := store.Search(searchCtx, workspaceRoot, rag.DefaultStrategy, input, embedder, rag.DefaultSearchTopK)
 	if err != nil {
-		return app.RAGContext{Mode: rag.ModeSkipped, Strategy: rag.DefaultStrategy, Model: model, Warning: "RAG skipped: " + app.AsError(err).Message}, []string{"RAG skipped: " + app.AsError(err).Code}
+		return app.RAGContext{Mode: rag.ModeSkipped, Strategy: rag.DefaultStrategy, Model: model, Warning: "RAG skipped: index missing"}, []string{"RAG skipped: index missing; next: /rag index"}
 	}
 	out := app.RAGContext{
 		Mode:       retrieval.Mode,
@@ -3756,13 +3761,25 @@ var newRAGEmbedder = func(model string) rag.Embedder {
 	return &rag.OllamaEmbedder{ModelID: model}
 }
 
+type ragBackendState struct {
+	Ollama    string
+	Model     string
+	ModelOK   bool
+	ListTried bool
+	ListError string
+}
+
 func handleRAGSlashResult(ctx context.Context, rt *runtime, parts []string) (slashContextResult, error) {
 	if len(parts) == 1 || parts[1] == "status" {
 		return slashContextResult{Output: ragStatusText(ctx, rt)}, nil
 	}
 	switch parts[1] {
 	case "setup":
-		return slashContextResult{PendingRAG: &tui.RAGPendingAction{Action: "setup", Title: "Install embeddings and index workspace", Detail: "Install/check Ollama, pull bge-m3, run smoke test, index workspace, enable RAG."}, Output: "RAG setup requires approval"}, nil
+		return slashContextResult{PendingRAG: &tui.RAGPendingAction{
+			Action: "setup",
+			Title:  "Install local embedding backend and index workspace",
+			Detail: "Install/check Ollama, pull bge-m3, run embedding smoke test, build initial JSONL index, enable RAG.",
+		}, Output: "RAG setup requires approval"}, nil
 	case "index":
 		out, err := runRAGIndex(ctx, rt, rt.Config.RAG.Enabled)
 		return slashContextResult{Output: out, ActiveConfig: &rt.Config}, err
@@ -3825,11 +3842,20 @@ func handleRAGSlashResult(ctx context.Context, rt *runtime, parts []string) (sla
 func runRAGPendingAction(ctx context.Context, diag io.Writer, rt *runtime, action tui.RAGPendingAction) (slashContextResult, error) {
 	switch action.Action {
 	case "setup":
-		if out, err := ensureRAGSetup(ctx); err != nil {
-			return slashContextResult{Output: strings.TrimSpace(out)}, err
+		setupOut, err := ensureRAGSetup(ctx)
+		if err != nil {
+			return slashContextResult{Output: strings.TrimSpace(setupOut)}, err
 		}
-		out, err := runRAGIndex(ctx, rt, true)
-		return slashContextResult{Output: "RAG setup complete\n" + out, ActiveConfig: &rt.Config}, err
+		rt.Config.RAG.Model = rag.DefaultModel
+		indexOut, err := runRAGIndex(ctx, rt, true)
+		out := strings.TrimSpace(setupOut)
+		if strings.TrimSpace(indexOut) != "" {
+			out += "\n\n" + strings.TrimSpace(indexOut)
+		}
+		if err == nil {
+			out += "\nrag setup complete"
+		}
+		return slashContextResult{Output: out, ActiveConfig: &rt.Config}, err
 	case "reset index":
 		workspaceRoot, _ := os.Getwd()
 		if err := (rag.Store{Root: filepath.Join(workspaceRoot, ".codingwriter")}).DeleteIndex(workspaceRoot); err != nil {
@@ -3868,7 +3894,12 @@ func runRAGPendingAction(ctx context.Context, diag io.Writer, rt *runtime, actio
 			return slashContextResult{}, err
 		}
 		rt.Config = cfg
-		lines := []string{"RAG stack deleted"}
+		lines := []string{"RAG deleted", "index: missing"}
+		if len(warnings) == 0 {
+			lines = append(lines, "model: missing", "ollama: missing / removed")
+		} else {
+			lines = append(lines, "model: missing / removal attempted", "ollama: missing / removed if Homebrew-owned")
+		}
 		for _, warning := range warnings {
 			if warning != "" {
 				lines = append(lines, "warning: "+warning)
@@ -3882,28 +3913,46 @@ func runRAGPendingAction(ctx context.Context, diag io.Writer, rt *runtime, actio
 }
 
 func ensureRAGSetup(ctx context.Context) (string, error) {
-	var b strings.Builder
+	lines := []string{"rag setup started"}
 	if _, err := ragRunner.LookPath("ollama"); err != nil {
 		if _, brewErr := ragRunner.LookPath("brew"); brewErr != nil {
-			return b.String(), app.NewError(app.CategoryCLI, "homebrew_missing", "Homebrew is required to install Ollama automatically", brewErr)
+			lines = append(lines, "homebrew missing")
+			return strings.Join(lines, "\n"), app.NewError(app.CategoryCLI, "homebrew_missing", "Homebrew is required to install Ollama automatically", brewErr)
 		}
+		lines = append(lines, "homebrew found", "brew install ollama")
 		out, err := ragRunner.Run(ctx, "brew", "install", "ollama")
-		b.WriteString(out)
 		if err != nil {
-			return b.String(), err
+			lines = append(lines, "brew install ollama failed: "+shortCommandOutput(out, err))
+			return strings.Join(lines, "\n"), err
 		}
+	} else {
+		lines = append(lines, "ollama found")
 	}
-	out, err := ragRunner.Run(ctx, "ollama", "pull", rag.DefaultModel)
-	b.WriteString(out)
+	lines = append(lines, "starting/verifying ollama")
+	listCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	out, err := ragRunner.Run(listCtx, "ollama", "list")
+	cancel()
 	if err != nil {
-		return b.String(), err
+		lines = append(lines, "ollama verify failed: "+shortCommandOutput(out, err), "hint: start Ollama and retry /rag setup")
+		return strings.Join(lines, "\n"), err
 	}
+	lines = append(lines, "ollama reachable")
+	lines = append(lines, "ollama pull "+rag.DefaultModel)
+	out, err = ragRunner.Run(ctx, "ollama", "pull", rag.DefaultModel)
+	if err != nil {
+		lines = append(lines, "ollama pull "+rag.DefaultModel+" failed: "+shortCommandOutput(out, err))
+		return strings.Join(lines, "\n"), err
+	}
+	lines = append(lines, "model ready: "+rag.DefaultModel)
+	lines = append(lines, "embedding smoke test")
 	smokeCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	if _, err := newRAGEmbedder(rag.DefaultModel).Embed(smokeCtx, []string{"smoke test"}); err != nil {
-		return b.String(), err
+		lines = append(lines, "embedding smoke test failed: "+err.Error())
+		return strings.Join(lines, "\n"), err
 	}
-	return b.String(), nil
+	lines = append(lines, "embedding smoke test passed")
+	return strings.Join(lines, "\n"), nil
 }
 
 func runRAGIndex(ctx context.Context, rt *runtime, enable bool) (string, error) {
@@ -3934,7 +3983,36 @@ func runRAGIndex(ctx context.Context, rt *runtime, enable bool) (string, error) 
 		}
 		rt.Config = cfg
 	}
-	return fmt.Sprintf("RAG index ready\ndocuments: %d\nfixed chunks: %d\nstructural chunks: %d\nstore: .codingwriter/rag/%s", result.Manifest.Documents, result.Report.Fixed.Chunks, result.Report.Structural.Chunks, result.Manifest.WorkspaceID), nil
+	embeddingsGenerated := result.Report.Fixed.Chunks + result.Report.Structural.Chunks
+	storePath := ".codingwriter/rag/" + result.Manifest.WorkspaceID + "/"
+	lines := []string{
+		"RAG index pipeline",
+		"scanning workspace",
+		"filtering files",
+		"extracting text",
+		fmt.Sprintf("accepted files: %d", result.Manifest.Documents),
+		"accepted: " + ragAcceptedSummary(result.Manifest.Files),
+		fmt.Sprintf("ignored files: %d", len(result.Ignored)),
+		"ignored: " + ragIgnoredSummary(result.Ignored),
+		fmt.Sprintf("text corpus: %d pages equivalent", result.Report.Corpus.PageEquivalentEstimate),
+		"chunking: fixed + structural",
+		fmt.Sprintf("chunking fixed: %d chunks", result.Report.Fixed.Chunks),
+		fmt.Sprintf("chunking structural: %d chunks", result.Report.Structural.Chunks),
+		"embedding: " + model,
+		fmt.Sprintf("generating embeddings fixed: %d", result.Report.Fixed.Chunks),
+		fmt.Sprintf("generating embeddings structural: %d", result.Report.Structural.Chunks),
+		fmt.Sprintf("embeddings generated: %d", embeddingsGenerated),
+		"storage: JSONL",
+		"saving JSONL index",
+		"writing comparison report",
+		"RAG index ready",
+		fmt.Sprintf("documents: %d", result.Manifest.Documents),
+		fmt.Sprintf("fixed chunks: %d", result.Report.Fixed.Chunks),
+		fmt.Sprintf("structural chunks: %d", result.Report.Structural.Chunks),
+		fmt.Sprintf("embeddings: %d", embeddingsGenerated),
+		"store: " + storePath,
+	}
+	return strings.Join(lines, "\n"), nil
 }
 
 func ragStoreForCWD() (rag.Store, string, error) {
@@ -3954,13 +4032,14 @@ func ragEnableProblem(ctx context.Context, rt *runtime) (string, string) {
 		return "index missing", "/rag index"
 	}
 	model := firstNonEmpty(rt.Config.RAG.Model, rag.DefaultModel)
-	if _, err := ragRunner.LookPath("ollama"); err != nil {
+	backend := ragBackendReady(ctx, model)
+	if backend.Ollama == "missing" {
 		return "Ollama unavailable", "/rag setup"
 	}
-	listCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
-	defer cancel()
-	out, err := ragRunner.Run(listCtx, "ollama", "list")
-	if err != nil || !strings.Contains(out, model) {
+	if backend.Ollama != "reachable" {
+		return "Ollama unreachable", "/rag setup"
+	}
+	if !backend.ModelOK {
 		return "model missing: " + model, "/rag setup"
 	}
 	return "", ""
@@ -3974,35 +4053,46 @@ func ragStatusText(ctx context.Context, rt *runtime) string {
 	model := firstNonEmpty(rt.Config.RAG.Model, rag.DefaultModel)
 	manifest, manifestErr := store.LoadManifest(workspaceRoot)
 	stale, staleReason := store.IsStale(workspaceRoot)
-	ollamaState := "missing"
-	if _, err := ragRunner.LookPath("ollama"); err == nil {
-		ollamaState = "available"
-	}
-	modelReady := false
-	if ollamaState == "available" {
-		listCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
-		defer cancel()
-		if out, err := ragRunner.Run(listCtx, "ollama", "list"); err == nil && strings.Contains(out, model) {
-			modelReady = true
-		}
-	}
+	backend := ragBackendReady(ctx, model)
 	lines := []string{
 		"RAG: " + mapBool(rt.Config.RAG.Enabled, "on", "off"),
-		"Ollama: " + ollamaState,
-		"model: " + model + " " + mapBool(modelReady, "ready", "missing"),
+		"Ollama: " + backend.Ollama,
+		"model: " + model + " " + mapBool(backend.ModelOK, "ready", "missing"),
+		"embedding: " + mapBool(backend.ModelOK, "ok", "missing"),
 	}
 	if manifestErr != nil {
-		lines = append(lines, "index: missing", "next: /rag setup")
+		next := "/rag setup"
+		if backend.ModelOK || rt.Config.RAG.Enabled {
+			next = "/rag index"
+		}
+		lines = append(lines, "index: missing", "next: "+next)
 	} else {
+		health := ragIndexHealth(store, workspaceRoot, manifest)
+		indexState := mapBool(stale, "stale", "ready")
+		if health.reason != "" {
+			indexState = "unusable"
+		}
 		lines = append(lines,
-			"index: "+mapBool(stale, "stale", "ready"),
+			"index: "+indexState,
+			"workspace: "+manifest.WorkspaceRoot,
 			fmt.Sprintf("documents: %d", manifest.Documents),
 			fmt.Sprintf("fixed chunks: %d", manifest.Strategies[rag.StrategyFixed].Chunks),
 			fmt.Sprintf("structural chunks: %d", manifest.Strategies[rag.StrategyStructural].Chunks),
+			"embeddings: "+health.embeddingState,
+			"store: .codingwriter/rag/"+manifest.WorkspaceID+"/",
 			"default strategy: "+manifest.DefaultStrategy,
+			"last indexed: "+manifest.IndexedAt.Format("2006-01-02 15:04"),
 		)
-		if staleReason != "" {
-			lines = append(lines, "reason: "+staleReason)
+		if health.reason != "" {
+			lines = append(lines, "reason: "+health.reason, "next: /rag index")
+		} else if staleReason != "" {
+			lines = append(lines, "reason: "+staleReason, "next: /rag index")
+		} else if backend.Ollama == "missing" {
+			lines = append(lines, "reason: Ollama unavailable", "next: /rag setup")
+		} else if backend.Ollama != "reachable" {
+			lines = append(lines, "reason: Ollama unreachable", "next: /rag setup")
+		} else if !backend.ModelOK {
+			lines = append(lines, "reason: model missing: "+model, "next: /rag setup")
 		}
 	}
 	return strings.Join(lines, "\n")
@@ -4017,10 +4107,10 @@ func ragReportText(rt *runtime) string {
 	if err != nil {
 		return "RAG report unavailable: index missing"
 	}
-	return fmt.Sprintf("Chunking comparison\n\nfixed:\n  chunks: %d\n  avg tokens: %.1f\n  min tokens: %d\n  max tokens: %d\n  overlap: %d\n  files covered: %d\n\nstructural:\n  chunks: %d\n  avg tokens: %.1f\n  min tokens: %d\n  max tokens: %d\n  sections: %d\n  files covered: %d\n\n%s",
+	return fmt.Sprintf("Chunking comparison\n\nfixed:\n  chunks: %d\n  avg tokens: %.1f\n  min tokens: %d\n  max tokens: %d\n  overlap: %d\n  files covered: %d\n\nstructural:\n  chunks: %d\n  avg tokens: %.1f\n  min tokens: %d\n  max tokens: %d\n  sections: %d\n  files covered: %d\n\ndefault search strategy: %s\n\nObservation:\n  %s",
 		report.Fixed.Chunks, report.Fixed.AvgTokens, report.Fixed.MinTokens, report.Fixed.MaxTokens, report.Fixed.OverlapTokens, report.Fixed.FilesCovered,
 		report.Structural.Chunks, report.Structural.AvgTokens, report.Structural.MinTokens, report.Structural.MaxTokens, report.Structural.Sections, report.Structural.FilesCovered,
-		strings.Join(report.Summary, "\n"))
+		rag.DefaultStrategy, strings.Join(report.Summary, "\n  "))
 }
 
 func ragChunksText(rt *runtime) string {
@@ -4052,21 +4142,178 @@ func ragSearchText(ctx context.Context, rt *runtime, query string) (string, erro
 	model := firstNonEmpty(rt.Config.RAG.Model, rag.DefaultModel)
 	searchCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	result, err := store.Search(searchCtx, workspaceRoot, rag.DefaultStrategy, query, newRAGEmbedder(model), rag.DefaultSearchTopK)
+	var embedder rag.Embedder = newRAGEmbedder(model)
+	backend := ragBackendReady(ctx, model)
+	if backend.Ollama != "reachable" || !backend.ModelOK {
+		embedder = nil
+	}
+	result, err := store.Search(searchCtx, workspaceRoot, rag.DefaultStrategy, query, embedder, rag.DefaultSearchTopK)
 	if err != nil {
-		return "", err
+		return strings.Join([]string{"RAG search", "mode: skipped", "warning: index missing", "next: /rag index"}, "\n"), nil
 	}
 	lines := []string{"RAG search", "mode: " + result.Mode, "strategy: " + result.Strategy}
 	if result.Model != "" {
 		lines = append(lines, "model: "+result.Model)
 	}
 	if result.Warning != "" {
+		lines = append(lines, "reason: "+strings.TrimPrefix(result.Warning, "semantic unavailable: "))
 		lines = append(lines, "warning: "+result.Warning)
 	}
+	if result.Mode == rag.ModeSkipped && strings.TrimSpace(result.Warning) == "index missing" {
+		lines = append(lines, "next: /rag index")
+	}
 	for i, res := range result.Results {
-		lines = append(lines, fmt.Sprintf("%d. %s / %s / %s / score %.2f", i+1, res.Chunk.Path, res.Chunk.Section, res.Chunk.ChunkID, res.Score))
+		lines = append(lines, fmt.Sprintf("%d. %s / %s / chunk %s / score %.2f", i+1, res.Chunk.Path, res.Chunk.Section, res.Chunk.ChunkID, res.Score))
 	}
 	return strings.Join(lines, "\n"), nil
+}
+
+func ragBackendReady(ctx context.Context, model string) ragBackendState {
+	out := ragBackendState{Ollama: "missing", Model: model}
+	if _, err := ragRunner.LookPath("ollama"); err != nil {
+		return out
+	}
+	listCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	list, err := ragRunner.Run(listCtx, "ollama", "list")
+	out.ListTried = true
+	if err != nil {
+		out.Ollama = "unreachable"
+		out.ListError = strings.TrimSpace(firstNonEmpty(list, err.Error()))
+		return out
+	}
+	out.Ollama = "reachable"
+	out.ModelOK = ragModelListed(list, model)
+	return out
+}
+
+func ragModelListed(list, model string) bool {
+	model = strings.TrimSpace(model)
+	if model == "" {
+		return false
+	}
+	for _, line := range strings.Split(list, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) == 0 {
+			continue
+		}
+		name := strings.TrimSpace(fields[0])
+		if name == model || strings.HasPrefix(name, model+":") {
+			return true
+		}
+	}
+	return false
+}
+
+func ragAcceptedSummary(files []rag.FileRecord) string {
+	seen := map[string]bool{}
+	for _, file := range files {
+		seen[filepath.ToSlash(file.Path)] = true
+	}
+	items := []string{}
+	for _, path := range []string{"README.md", "RAG.md"} {
+		if seen[path] {
+			items = append(items, path)
+		}
+	}
+	if hasPathPrefixAndSuffix(seen, "docs/", ".md") {
+		items = append(items, "docs/*.md")
+	}
+	if hasPathPrefixAndSuffix(seen, "internal/", ".go") {
+		items = append(items, "internal/**/*.go")
+	}
+	if len(items) == 0 {
+		for path := range seen {
+			items = append(items, path)
+		}
+		sort.Strings(items)
+		if len(items) > 5 {
+			items = items[:5]
+		}
+	}
+	if len(items) == 0 {
+		return "none"
+	}
+	return strings.Join(items, ", ")
+}
+
+func ragIgnoredSummary(ignored []string) string {
+	if len(ignored) == 0 {
+		return "none"
+	}
+	seen := map[string]bool{}
+	for _, item := range ignored {
+		item = strings.Trim(filepath.ToSlash(strings.TrimSpace(item)), "/")
+		if item == "" {
+			continue
+		}
+		seen[strings.Split(item, "/")[0]] = true
+	}
+	ordered := []string{}
+	for _, name := range []string{".git", ".codingwriter", ".assistant", "tmp", "build", "artifacts"} {
+		if seen[name] {
+			ordered = append(ordered, name)
+			delete(seen, name)
+		}
+	}
+	extras := make([]string, 0, len(seen))
+	for name := range seen {
+		extras = append(extras, name)
+	}
+	sort.Strings(extras)
+	ordered = append(ordered, extras...)
+	if len(ordered) > 10 {
+		ordered = ordered[:10]
+	}
+	return strings.Join(ordered, ", ")
+}
+
+func hasPathPrefixAndSuffix(paths map[string]bool, prefix, suffix string) bool {
+	for path := range paths {
+		if strings.HasPrefix(path, prefix) && strings.HasSuffix(path, suffix) {
+			return true
+		}
+	}
+	return false
+}
+
+type ragIndexHealthResult struct {
+	embeddingState string
+	reason         string
+}
+
+func ragIndexHealth(store rag.Store, workspaceRoot string, manifest rag.Manifest) ragIndexHealthResult {
+	totalChunks := manifest.Strategies[rag.StrategyFixed].Chunks + manifest.Strategies[rag.StrategyStructural].Chunks
+	fixedEmb, fixedErr := store.LoadEmbeddings(workspaceRoot, rag.StrategyFixed)
+	structuralEmb, structuralErr := store.LoadEmbeddings(workspaceRoot, rag.StrategyStructural)
+	if fixedErr != nil || structuralErr != nil {
+		return ragIndexHealthResult{embeddingState: "missing", reason: "embeddings missing"}
+	}
+	totalEmb := len(fixedEmb) + len(structuralEmb)
+	if totalEmb != totalChunks {
+		return ragIndexHealthResult{embeddingState: "unusable", reason: fmt.Sprintf("embedding count mismatch: %d embeddings for %d chunks", totalEmb, totalChunks)}
+	}
+	for _, emb := range append(fixedEmb, structuralEmb...) {
+		if emb.Model != manifest.EmbeddingModel || emb.Dimension != manifest.EmbeddingDimension {
+			return ragIndexHealthResult{embeddingState: "unusable", reason: "embedding dimension/model mismatch"}
+		}
+	}
+	if totalEmb == 0 {
+		return ragIndexHealthResult{embeddingState: "missing", reason: "embeddings missing"}
+	}
+	return ragIndexHealthResult{embeddingState: fmt.Sprintf("ready (%d)", totalEmb)}
+}
+
+func shortCommandOutput(out string, err error) string {
+	text := strings.TrimSpace(out)
+	if text == "" && err != nil {
+		text = err.Error()
+	}
+	text = strings.Join(strings.Fields(text), " ")
+	if len(text) > 180 {
+		text = text[:180] + "..."
+	}
+	return text
 }
 
 func mapBool(ok bool, yes, no string) string {

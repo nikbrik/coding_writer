@@ -25,8 +25,8 @@ The v1 user story:
 
 ```text
 User opens a workspace with cw.
-User sets up local embeddings from TUI.
-User indexes workspace docs/code from TUI.
+User sets up local embeddings from TUI; setup also builds the first workspace index.
+User can rebuild the workspace index later from TUI.
 User sees chunk metadata, embeddings, saved JSONL index, and strategy comparison.
 User searches the index from TUI.
 Normal chat automatically receives visible RAG context when the index is available.
@@ -173,7 +173,8 @@ index: missing
 next: /rag setup
 ```
 
-Example after setup but before indexing:
+Example after backend setup but before indexing, if setup did not complete the
+initial index:
 
 ```text
 RAG: on
@@ -215,7 +216,8 @@ next: /rag index
 
 ### 3.2. `/rag setup`
 
-Guided setup installs and verifies local embedding support.
+Guided setup installs and verifies local embedding support, then builds the first
+workspace index. `/rag index` remains available as the explicit reindex command.
 
 The command first renders an approval screen:
 
@@ -226,6 +228,7 @@ Will run:
 - brew install ollama
 - ollama pull bge-m3
 - embedding smoke test through http://127.0.0.1:11434/api/embed
+- build initial JSONL workspace index
 
 Network: required
 Disk: about 1.2 GB for bge-m3
@@ -244,6 +247,14 @@ installing ollama
 starting/verifying ollama
 pulling bge-m3
 embedding smoke test passed
+scanning workspace
+chunking fixed
+chunking structural
+generating embeddings fixed
+generating embeddings structural
+saving JSONL index
+writing comparison report
+index ready
 rag setup complete
 ```
 
@@ -257,7 +268,8 @@ Fallback behavior:
 
 ### 3.3. `/rag index`
 
-Builds the full Day 21 pipeline inside TUI.
+Rebuilds the full Day 21 index pipeline inside TUI after setup, or when the
+workspace changed.
 
 Visible phases:
 
@@ -1113,9 +1125,15 @@ Visible proof:
 - Ollama installation/check step;
 - model pull step;
 - embedding smoke test passed;
-- `/rag status` shows model ready.
+- initial workspace index pipeline runs;
+- accepted and ignored file counts are visible;
+- corpus page equivalent is at least 20-30 pages;
+- fixed and structural chunking complete;
+- embeddings generated;
+- JSONL index saved;
+- `/rag status` shows model ready and index ready.
 
-### 11.4. Indexing
+### 11.4. Reindexing
 
 Inside TUI:
 
@@ -1125,6 +1143,7 @@ Inside TUI:
 
 Visible proof:
 
+- command rebuilds the saved index rather than installing backend again;
 - scanning workspace;
 - accepted and ignored file counts;
 - corpus page equivalent is at least 20-30 pages;

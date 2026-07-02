@@ -352,8 +352,10 @@ func TestRAGSetupRequiresApprovalThenIndexesWorkspace(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(confirmed.Output, "RAG setup complete") || !strings.Contains(confirmed.Output, "RAG index ready") {
-		t.Fatalf("unexpected setup output:\n%s", confirmed.Output)
+	for _, want := range []string{"rag setup started", "ollama pull " + rag.DefaultModel, "embedding smoke test passed", "rag setup complete", "RAG index pipeline", "accepted files: 1", "chunking: fixed + structural", "embeddings generated:", "storage: JSONL", "RAG index ready"} {
+		if !strings.Contains(confirmed.Output, want) {
+			t.Fatalf("setup output missing %q:\n%s", want, confirmed.Output)
+		}
 	}
 	if !rt.Config.RAG.Enabled || rt.Config.RAG.Model != rag.DefaultModel {
 		t.Fatalf("setup should enable RAG config: %+v", rt.Config.RAG)
@@ -368,6 +370,9 @@ func TestRAGSetupRequiresApprovalThenIndexesWorkspace(t *testing.T) {
 	joinedRuns := strings.Join(fakeRunner.runs, "\n")
 	if !strings.Contains(joinedRuns, "ollama pull "+rag.DefaultModel) {
 		t.Fatalf("setup did not pull model, runs=%v", fakeRunner.runs)
+	}
+	if !strings.Contains(joinedRuns, "ollama list") {
+		t.Fatalf("setup did not verify ollama reachability, runs=%v", fakeRunner.runs)
 	}
 }
 
@@ -393,14 +398,83 @@ func TestRAGIndexPreservesDisabledState(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(indexed.Output, "RAG index ready") {
-		t.Fatalf("unexpected index output:\n%s", indexed.Output)
+	for _, want := range []string{"RAG index pipeline", "scanning workspace", "filtering files", "extracting text", "accepted files: 1", "text corpus:", "chunking fixed:", "chunking structural:", "embeddings generated:", "saving JSONL index", "writing comparison report", "RAG index ready", "store: .codingwriter/rag/"} {
+		if !strings.Contains(indexed.Output, want) {
+			t.Fatalf("index output missing %q:\n%s", want, indexed.Output)
+		}
 	}
 	if rt.Config.RAG.Enabled {
 		t.Fatalf("/rag index should preserve disabled automatic retrieval: %+v", rt.Config.RAG)
 	}
 	if _, err := (rag.Store{Root: filepath.Join(workspace, ".codingwriter")}).LoadManifest(workspace); err != nil {
 		t.Fatalf("/rag index should still write an index: %v", err)
+	}
+	report, err := handleRAGSlashResult(context.Background(), rt, []string{"/rag", "report"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"Chunking comparison", "fixed:", "structural:", "default search strategy: structural", "Observation:"} {
+		if !strings.Contains(report.Output, want) {
+			t.Fatalf("report output missing %q:\n%s", want, report.Output)
+		}
+	}
+}
+
+func TestRAGSearchFallsBackToLexicalWhenModelMissing(t *testing.T) {
+	storageDir := t.TempDir()
+	workspace := t.TempDir()
+	t.Chdir(workspace)
+	if err := os.WriteFile(filepath.Join(workspace, "notes.md"), []byte("# Trusted verification\n\ntrusted verification uses local evidence."), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	rt, err := newRuntime(context.Background(), &globalOptions{StorageDir: storageDir, Model: "fake/model"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	storeRoot := filepath.Join(workspace, ".codingwriter")
+	if _, err := rag.BuildIndex(context.Background(), rag.IndexOptions{WorkspaceRoot: workspace, StorageRoot: storeRoot}, fakeRAGEmbedder{model: rag.DefaultModel}); err != nil {
+		t.Fatal(err)
+	}
+
+	oldRunner := ragRunner
+	ragRunner = &nonHomebrewOllamaRunner{}
+	t.Cleanup(func() { ragRunner = oldRunner })
+
+	status := ragStatusText(context.Background(), rt)
+	for _, want := range []string{"index: ready", "model: bge-m3 missing", "reason: model missing: bge-m3", "next: /rag setup"} {
+		if !strings.Contains(status, want) {
+			t.Fatalf("missing-model status output missing %q:\n%s", want, status)
+		}
+	}
+
+	out, err := ragSearchText(context.Background(), rt, "trusted verification")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"RAG search", "mode: lexical_fallback", "reason: embedding model missing", "warning: semantic unavailable: embedding model missing", "notes.md", "score"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("fallback search output missing %q:\n%s", want, out)
+		}
+	}
+}
+
+func TestRAGSearchMissingIndexShowsNextAction(t *testing.T) {
+	storageDir := t.TempDir()
+	workspace := t.TempDir()
+	t.Chdir(workspace)
+	rt, err := newRuntime(context.Background(), &globalOptions{StorageDir: storageDir, Model: "fake/model"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	out, err := ragSearchText(context.Background(), rt, "trusted verification")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"RAG search", "mode: skipped", "warning: index missing", "next: /rag index"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("missing-index search output missing %q:\n%s", want, out)
+		}
 	}
 }
 
@@ -422,8 +496,37 @@ func TestRAGStatusUsesShortOllamaListTimeout(t *testing.T) {
 	if !fakeRunner.sawList {
 		t.Fatal("status should query ollama list when ollama is available")
 	}
-	if !strings.Contains(out, "model: bge-m3 ready") {
+	if !strings.Contains(out, "Ollama: reachable") || !strings.Contains(out, "model: bge-m3 ready") || !strings.Contains(out, "embedding: ok") {
 		t.Fatalf("unexpected status output:\n%s", out)
+	}
+}
+
+func TestRAGStatusShowsReadyIndexAndEmbeddings(t *testing.T) {
+	storageDir := t.TempDir()
+	workspace := t.TempDir()
+	t.Chdir(workspace)
+	if err := os.WriteFile(filepath.Join(workspace, "README.md"), []byte("# RAG\n\nEmbeddings power vector search."), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	rt, err := newRuntime(context.Background(), &globalOptions{StorageDir: storageDir, Model: "fake/model"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rt.Config.RAG.Enabled = true
+	rt.Config.RAG.Model = rag.DefaultModel
+	if _, err := rag.BuildIndex(context.Background(), rag.IndexOptions{WorkspaceRoot: workspace, StorageRoot: filepath.Join(workspace, ".codingwriter")}, fakeRAGEmbedder{model: rag.DefaultModel}); err != nil {
+		t.Fatal(err)
+	}
+
+	oldRunner := ragRunner
+	ragRunner = &fakeCommandRunner{paths: map[string]bool{"ollama": true}}
+	t.Cleanup(func() { ragRunner = oldRunner })
+
+	out := ragStatusText(context.Background(), rt)
+	for _, want := range []string{"RAG: on", "Ollama: reachable", "model: bge-m3 ready", "embedding: ok", "index: ready", "workspace: " + workspace, "documents: 1", "fixed chunks:", "structural chunks:", "embeddings: ready", "store: .codingwriter/rag/", "default strategy: structural", "last indexed:"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("status output missing %q:\n%s", want, out)
+		}
 	}
 }
 
