@@ -3929,9 +3929,7 @@ func ensureRAGSetup(ctx context.Context) (string, error) {
 		lines = append(lines, "ollama found")
 	}
 	lines = append(lines, "starting/verifying ollama")
-	listCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-	out, err := ragRunner.Run(listCtx, "ollama", "list")
-	cancel()
+	out, err := ensureOllamaReachable(ctx, &lines)
 	if err != nil {
 		lines = append(lines, "ollama verify failed: "+shortCommandOutput(out, err), "hint: start Ollama and retry /rag setup")
 		return strings.Join(lines, "\n"), err
@@ -3953,6 +3951,61 @@ func ensureRAGSetup(ctx context.Context) (string, error) {
 	}
 	lines = append(lines, "embedding smoke test passed")
 	return strings.Join(lines, "\n"), nil
+}
+
+func ensureOllamaReachable(ctx context.Context, lines *[]string) (string, error) {
+	out, err := runOllamaList(ctx)
+	if err == nil {
+		return out, nil
+	}
+	firstOut, firstErr := out, err
+	if _, brewErr := ragRunner.LookPath("brew"); brewErr != nil {
+		return firstOut, firstErr
+	}
+	versions, versionErr := ragRunner.Run(ctx, "brew", "list", "--versions", "ollama")
+	if versionErr != nil || strings.TrimSpace(versions) == "" {
+		return firstOut, firstErr
+	}
+	*lines = append(*lines, "brew services start ollama")
+	serviceCtx, cancel := context.WithTimeout(ctx, 45*time.Second)
+	serviceOut, serviceErr := ragRunner.Run(serviceCtx, "brew", "services", "start", "ollama")
+	cancel()
+	if serviceErr != nil {
+		*lines = append(*lines, "brew services start ollama failed: "+shortCommandOutput(serviceOut, serviceErr))
+	} else {
+		*lines = append(*lines, "ollama service start requested")
+	}
+	var lastOut string
+	var lastErr error
+	for attempt := 0; attempt < 5; attempt++ {
+		lastOut, lastErr = runOllamaList(ctx)
+		if lastErr == nil {
+			return lastOut, nil
+		}
+		if attempt < 4 {
+			select {
+			case <-ctx.Done():
+				return lastOut, ctx.Err()
+			case <-time.After(time.Second):
+			}
+		}
+	}
+	return firstNonEmpty(lastOut, firstOut), firstNonNil(lastErr, firstErr)
+}
+
+func runOllamaList(ctx context.Context) (string, error) {
+	listCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	return ragRunner.Run(listCtx, "ollama", "list")
+}
+
+func firstNonNil(errs ...error) error {
+	for _, err := range errs {
+		if err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func runRAGIndex(ctx context.Context, rt *runtime, enable bool) (string, error) {

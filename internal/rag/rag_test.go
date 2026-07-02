@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -154,6 +155,36 @@ func TestBuildIndexStoreAndSearch(t *testing.T) {
 	}
 }
 
+func TestEmbedChunksBatchesLargeChunkSets(t *testing.T) {
+	chunks := make([]Chunk, 0, embeddingBatchSize+3)
+	for i := 0; i < embeddingBatchSize+3; i++ {
+		chunks = append(chunks, Chunk{
+			ChunkID:       "chunk_" + strconv.Itoa(i),
+			Text:          "chunk text " + strconv.Itoa(i),
+			ContentSHA256: "sum_" + strconv.Itoa(i),
+		})
+	}
+	embedder := &batchRecordingEmbedder{}
+	embeddings, err := embedChunks(context.Background(), chunks, embedder, time.Date(2026, 7, 2, 12, 0, 0, 0, time.UTC))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(embeddings) != len(chunks) {
+		t.Fatalf("expected %d embeddings, got %d", len(chunks), len(embeddings))
+	}
+	if len(embedder.calls) != 2 {
+		t.Fatalf("expected batched embed calls, got %v", embedder.calls)
+	}
+	if embedder.calls[0] != embeddingBatchSize || embedder.calls[1] != 3 {
+		t.Fatalf("unexpected batch sizes: %v", embedder.calls)
+	}
+	for i, emb := range embeddings {
+		if emb.ChunkID != chunks[i].ChunkID || emb.Model != "test/bge-m3" || emb.Provider != "test" {
+			t.Fatalf("bad embedding metadata at %d: %#v", i, emb)
+		}
+	}
+}
+
 func TestStoreIsStaleWhenIndexedFileDeleted(t *testing.T) {
 	root := t.TempDir()
 	storageRoot := filepath.Join(root, "storage")
@@ -216,4 +247,20 @@ func sections(chunks []Chunk) []string {
 		out = append(out, ch.Section)
 	}
 	return out
+}
+
+type batchRecordingEmbedder struct {
+	calls []int
+}
+
+func (e *batchRecordingEmbedder) Model() string    { return "test/bge-m3" }
+func (e *batchRecordingEmbedder) Provider() string { return "test" }
+
+func (e *batchRecordingEmbedder) Embed(ctx context.Context, texts []string) ([][]float64, error) {
+	e.calls = append(e.calls, len(texts))
+	out := make([][]float64, 0, len(texts))
+	for i := range texts {
+		out = append(out, []float64{float64(i + 1), 1})
+	}
+	return out, nil
 }

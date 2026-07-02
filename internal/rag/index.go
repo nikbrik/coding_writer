@@ -6,6 +6,8 @@ import (
 	"time"
 )
 
+const embeddingBatchSize = 16
+
 type IndexResult struct {
 	Manifest Manifest `json:"manifest"`
 	Report   Report   `json:"report"`
@@ -50,35 +52,42 @@ func BuildIndex(ctx context.Context, opts IndexOptions, embedder Embedder) (Inde
 }
 
 func embedChunks(ctx context.Context, chunks []Chunk, embedder Embedder, now time.Time) ([]Embedding, error) {
-	texts := make([]string, 0, len(chunks))
-	for _, ch := range chunks {
-		texts = append(texts, ch.Text)
-	}
-	vectors, err := embedder.Embed(ctx, texts)
-	if err != nil {
-		return nil, err
-	}
-	if len(vectors) != len(chunks) {
-		return nil, fmt.Errorf("embedding count mismatch: %d vectors for %d chunks", len(vectors), len(chunks))
-	}
 	out := make([]Embedding, 0, len(chunks))
 	dim := 0
-	for i, vec := range vectors {
-		if dim == 0 {
-			dim = len(vec)
+	for start := 0; start < len(chunks); start += embeddingBatchSize {
+		end := start + embeddingBatchSize
+		if end > len(chunks) {
+			end = len(chunks)
 		}
-		if len(vec) != dim {
-			return nil, fmt.Errorf("embedding dimension mismatch")
+		texts := make([]string, 0, end-start)
+		for _, ch := range chunks[start:end] {
+			texts = append(texts, ch.Text)
 		}
-		out = append(out, Embedding{
-			ChunkID:       chunks[i].ChunkID,
-			Model:         embedder.Model(),
-			Provider:      embedder.Provider(),
-			Dimension:     len(vec),
-			Vector:        vec,
-			ContentSHA256: chunks[i].ContentSHA256,
-			CreatedAt:     now,
-		})
+		vectors, err := embedder.Embed(ctx, texts)
+		if err != nil {
+			return nil, err
+		}
+		if len(vectors) != len(texts) {
+			return nil, fmt.Errorf("embedding count mismatch: %d vectors for %d chunks", len(vectors), len(texts))
+		}
+		for i, vec := range vectors {
+			if dim == 0 {
+				dim = len(vec)
+			}
+			if len(vec) != dim {
+				return nil, fmt.Errorf("embedding dimension mismatch")
+			}
+			chunk := chunks[start+i]
+			out = append(out, Embedding{
+				ChunkID:       chunk.ChunkID,
+				Model:         embedder.Model(),
+				Provider:      embedder.Provider(),
+				Dimension:     len(vec),
+				Vector:        vec,
+				ContentSHA256: chunk.ContentSHA256,
+				CreatedAt:     now,
+			})
+		}
 	}
 	return out, nil
 }

@@ -116,6 +116,37 @@ func (r *fakeCommandRunner) Run(ctx context.Context, name string, args ...string
 	return "ok\n", nil
 }
 
+type flakyOllamaRunner struct {
+	paths     map[string]bool
+	runs      []string
+	listCalls int
+}
+
+func (r *flakyOllamaRunner) LookPath(file string) (string, error) {
+	if r.paths[file] {
+		return "/fake/bin/" + file, nil
+	}
+	return "", os.ErrNotExist
+}
+
+func (r *flakyOllamaRunner) Run(ctx context.Context, name string, args ...string) (string, error) {
+	r.runs = append(r.runs, strings.TrimSpace(name+" "+strings.Join(args, " ")))
+	if name == "ollama" && len(args) > 0 && args[0] == "list" {
+		r.listCalls++
+		if r.listCalls == 1 {
+			return "could not connect to ollama\n", fmt.Errorf("exit status 1")
+		}
+		return rag.DefaultModel + ":latest\n", nil
+	}
+	if name == "brew" && strings.Join(args, " ") == "list --versions ollama" {
+		return "ollama 0.9.0\n", nil
+	}
+	if name == "brew" && strings.Join(args, " ") == "services start ollama" {
+		return "started\n", nil
+	}
+	return "ok\n", nil
+}
+
 type fakeRAGEmbedder struct {
 	model string
 }
@@ -373,6 +404,36 @@ func TestRAGSetupRequiresApprovalThenIndexesWorkspace(t *testing.T) {
 	}
 	if !strings.Contains(joinedRuns, "ollama list") {
 		t.Fatalf("setup did not verify ollama reachability, runs=%v", fakeRunner.runs)
+	}
+}
+
+func TestRAGSetupStartsHomebrewOllamaServiceWhenUnreachable(t *testing.T) {
+	oldRunner := ragRunner
+	oldEmbedder := newRAGEmbedder
+	fakeRunner := &flakyOllamaRunner{paths: map[string]bool{"ollama": true, "brew": true}}
+	ragRunner = fakeRunner
+	newRAGEmbedder = func(model string) rag.Embedder { return fakeRAGEmbedder{model: model} }
+	t.Cleanup(func() {
+		ragRunner = oldRunner
+		newRAGEmbedder = oldEmbedder
+	})
+
+	out, err := ensureRAGSetup(context.Background())
+	if err != nil {
+		t.Fatalf("setup should retry after starting service: %v\n%s", err, out)
+	}
+	for _, want := range []string{"starting/verifying ollama", "brew services start ollama", "ollama service start requested", "ollama reachable", "ollama pull " + rag.DefaultModel, "embedding smoke test passed"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("setup output missing %q:\n%s", want, out)
+		}
+	}
+	joinedRuns := strings.Join(fakeRunner.runs, "\n")
+	firstList := strings.Index(joinedRuns, "ollama list")
+	serviceStart := strings.Index(joinedRuns, "brew services start ollama")
+	lastList := strings.LastIndex(joinedRuns, "ollama list")
+	pull := strings.Index(joinedRuns, "ollama pull "+rag.DefaultModel)
+	if firstList < 0 || serviceStart < 0 || lastList <= firstList || pull < lastList {
+		t.Fatalf("unexpected setup command order:\n%s", joinedRuns)
 	}
 }
 
