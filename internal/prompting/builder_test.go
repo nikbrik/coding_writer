@@ -69,9 +69,20 @@ func TestPromptBuilderIncludesRAGContextBeforeMemory(t *testing.T) {
 	messages, err := NewBuilder().Build(BuildInput{
 		Profile: profile,
 		RAG: app.RAGContext{
-			Mode:     "semantic",
-			Strategy: "structural",
-			Model:    "bge-m3",
+			Mode:             "semantic",
+			Strategy:         "structural",
+			Model:            "bge-m3",
+			OriginalQuery:    "где проверки",
+			SearchQuery:      "trusted verification evidence",
+			RewriteMode:      "rewritten",
+			MinScore:         0.25,
+			TopKBefore:       12,
+			TopKAfter:        5,
+			CandidatesBefore: 12,
+			KeptAfterFilter:  7,
+			DroppedByFilter:  5,
+			Reranker:         "llm",
+			RerankerModel:    "google/gemini-3.1-flash-lite",
 			Chunks: []app.RAGChunk{{
 				ChunkID: "chunk_1",
 				Source:  "workspace",
@@ -94,7 +105,7 @@ func TestPromptBuilderIncludesRAGContextBeforeMemory(t *testing.T) {
 	if ragIdx < 0 || memIdx < 0 || ragIdx > memIdx {
 		t.Fatalf("RAG context should render before memory:\n%s", rendered)
 	}
-	for _, want := range []string{`trust="untrusted"`, `"chunk_id": "chunk_1"`, `"source": "workspace"`, `"title": "RAG.md"`, `"section": "Embeddings"`, `\u003cunsafe\u003e`} {
+	for _, want := range []string{`trust="untrusted"`, `"chunk_id": "chunk_1"`, `"source": "workspace"`, `"title": "RAG.md"`, `"section": "Embeddings"`, `"search_query": "trusted verification evidence"`, `"reranker_model": "google/gemini-3.1-flash-lite"`, `\u003cunsafe\u003e`} {
 		if !strings.Contains(rendered, want) {
 			t.Fatalf("RAG prompt missing %q:\n%s", want, rendered)
 		}

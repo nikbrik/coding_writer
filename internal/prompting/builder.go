@@ -101,12 +101,45 @@ type promptRAGChunk struct {
 
 func renderRAGBlock(ctx app.RAGContext) string {
 	compact := struct {
-		Mode     string           `json:"mode"`
-		Strategy string           `json:"strategy"`
-		Model    string           `json:"model,omitempty"`
-		Warning  string           `json:"warning,omitempty"`
-		Chunks   []promptRAGChunk `json:"chunks"`
-	}{Mode: ctx.Mode, Strategy: ctx.Strategy, Model: ctx.Model, Warning: ctx.Warning}
+		Mode             string           `json:"mode"`
+		Strategy         string           `json:"strategy"`
+		Model            string           `json:"model,omitempty"`
+		Warning          string           `json:"warning,omitempty"`
+		OriginalQuery    string           `json:"original_query,omitempty"`
+		SearchQuery      string           `json:"search_query,omitempty"`
+		RewriteMode      string           `json:"rewrite_mode,omitempty"`
+		RewriteWarning   string           `json:"rewrite_warning,omitempty"`
+		MinScore         float64          `json:"min_score,omitempty"`
+		TopKBefore       int              `json:"top_k_before,omitempty"`
+		TopKAfter        int              `json:"top_k_after,omitempty"`
+		CandidatesBefore int              `json:"candidates_before,omitempty"`
+		KeptAfterFilter  int              `json:"kept_after_filter,omitempty"`
+		DroppedByFilter  int              `json:"dropped_by_filter,omitempty"`
+		Reranker         string           `json:"reranker,omitempty"`
+		RerankerModel    string           `json:"reranker_model,omitempty"`
+		RerankerFallback string           `json:"reranker_fallback,omitempty"`
+		RerankerWarning  string           `json:"reranker_warning,omitempty"`
+		Chunks           []promptRAGChunk `json:"chunks"`
+	}{
+		Mode:             ctx.Mode,
+		Strategy:         ctx.Strategy,
+		Model:            ctx.Model,
+		Warning:          ctx.Warning,
+		OriginalQuery:    ctx.OriginalQuery,
+		SearchQuery:      ctx.SearchQuery,
+		RewriteMode:      ctx.RewriteMode,
+		RewriteWarning:   ctx.RewriteWarning,
+		MinScore:         ctx.MinScore,
+		TopKBefore:       ctx.TopKBefore,
+		TopKAfter:        ctx.TopKAfter,
+		CandidatesBefore: ctx.CandidatesBefore,
+		KeptAfterFilter:  ctx.KeptAfterFilter,
+		DroppedByFilter:  ctx.DroppedByFilter,
+		Reranker:         ctx.Reranker,
+		RerankerModel:    ctx.RerankerModel,
+		RerankerFallback: ctx.RerankerFallback,
+		RerankerWarning:  ctx.RerankerWarning,
+	}
 	for _, ch := range ctx.Chunks {
 		compact.Chunks = append(compact.Chunks, promptRAGChunk{
 			ChunkID:   ch.ChunkID,

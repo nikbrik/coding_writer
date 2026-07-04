@@ -616,15 +616,16 @@ func retrieveRAGForChat(ctx context.Context, rt *runtime, input string, renderOn
 	}
 	store := rag.Store{Root: filepath.Join(workspaceRoot, ".codingwriter")}
 	stale, staleReason := store.IsStale(workspaceRoot)
-	searchCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	searchCtx, cancel := context.WithTimeout(ctx, 45*time.Second)
 	defer cancel()
 	var embedder rag.Embedder = newRAGEmbedder(model)
 	backend := ragBackendReady(ctx, model)
 	if backend.Ollama != "reachable" || !backend.ModelOK {
 		embedder = nil
 	}
-	retrieval, err := store.Search(searchCtx, workspaceRoot, rag.DefaultStrategy, input, embedder, rag.DefaultSearchTopK)
-	if err != nil {
+	settings := normalizeRAGSettings(rt.Config.RAG)
+	retrieval := enhancedRAGSearch(searchCtx, rt, store, workspaceRoot, input, embedder, settings, renderOnly)
+	if retrieval.Mode == rag.ModeSkipped && retrieval.Warning == "index missing" {
 		return app.RAGContext{Mode: rag.ModeSkipped, Strategy: rag.DefaultStrategy, Model: model, Warning: "RAG skipped: index missing"}, []string{"RAG skipped: index missing; next: /rag index"}
 	}
 	out := app.RAGContext{
@@ -634,6 +635,7 @@ func retrieveRAGForChat(ctx context.Context, rt *runtime, input string, renderOn
 		Warning:    retrieval.Warning,
 		DurationMS: retrieval.DurationMS,
 	}
+	applyRAGMetadata(&out, retrieval)
 	for _, result := range retrieval.Results {
 		out.Chunks = append(out.Chunks, app.RAGChunk{
 			ChunkID:   result.Chunk.ChunkID,
@@ -650,6 +652,12 @@ func retrieveRAGForChat(ctx context.Context, rt *runtime, input string, renderOn
 	warnings := []string{}
 	if retrieval.Warning != "" {
 		warnings = append(warnings, "RAG "+retrieval.Mode+": "+retrieval.Warning)
+	}
+	if retrieval.Rewrite.Warning != "" {
+		warnings = append(warnings, "RAG rewrite: "+retrieval.Rewrite.Warning)
+	}
+	if retrieval.RerankerWarning != "" {
+		warnings = append(warnings, "RAG reranker: "+retrieval.RerankerWarning)
 	}
 	if stale {
 		if staleReason == "" {
@@ -3761,6 +3769,291 @@ var newRAGEmbedder = func(model string) rag.Embedder {
 	return &rag.OllamaEmbedder{ModelID: model}
 }
 
+type ragRetrievalSettings struct {
+	RewriteEnabled bool
+	RerankEnabled  bool
+	RerankModel    string
+	MinScore       float64
+	TopKBefore     int
+	TopKAfter      int
+	MMRLambda      float64
+}
+
+func normalizeRAGSettings(cfg app.RAGConfig) ragRetrievalSettings {
+	rewriteEnabled := true
+	if cfg.RewriteEnabled != nil {
+		rewriteEnabled = *cfg.RewriteEnabled
+	}
+	rerankEnabled := true
+	if cfg.RerankEnabled != nil {
+		rerankEnabled = *cfg.RerankEnabled
+	}
+	out := ragRetrievalSettings{
+		RewriteEnabled: rewriteEnabled,
+		RerankEnabled:  rerankEnabled,
+		RerankModel:    firstNonEmpty(cfg.RerankModel, rag.DefaultRerankModel),
+		MinScore:       rag.DefaultMinScore,
+		TopKBefore:     cfg.TopKBefore,
+		TopKAfter:      cfg.TopKAfter,
+		MMRLambda:      cfg.MMRLambda,
+	}
+	if cfg.MinScore != nil {
+		out.MinScore = *cfg.MinScore
+	}
+	if out.MinScore < 0 {
+		out.MinScore = 0
+	}
+	if out.MinScore > 1 {
+		out.MinScore = 1
+	}
+	if out.TopKBefore <= 0 {
+		out.TopKBefore = rag.DefaultTopKBefore
+	}
+	if out.TopKAfter <= 0 {
+		out.TopKAfter = rag.DefaultSearchTopK
+	}
+	if out.TopKBefore < out.TopKAfter {
+		out.TopKBefore = out.TopKAfter
+	}
+	if out.MMRLambda <= 0 || out.MMRLambda > 1 {
+		out.MMRLambda = rag.DefaultMMRLambda
+	}
+	return out
+}
+
+func boolPtr(value bool) *bool {
+	v := value
+	return &v
+}
+
+func floatPtr(value float64) *float64 {
+	v := value
+	return &v
+}
+
+func applyRAGMetadata(out *app.RAGContext, retrieval rag.RetrievalContext) {
+	out.OriginalQuery = retrieval.OriginalQuery
+	out.SearchQuery = retrieval.SearchQuery
+	out.RewriteMode = retrieval.Rewrite.Mode
+	out.RewriteWarning = retrieval.Rewrite.Warning
+	out.MinScore = retrieval.MinScore
+	out.TopKBefore = retrieval.TopKBefore
+	out.TopKAfter = retrieval.TopKAfter
+	out.CandidatesBefore = retrieval.CandidatesBefore
+	out.KeptAfterFilter = retrieval.KeptAfterFilter
+	out.DroppedByFilter = retrieval.DroppedByFilter
+	out.Reranker = retrieval.Reranker
+	out.RerankerModel = retrieval.RerankerModel
+	out.RerankerFallback = retrieval.RerankerFallback
+	out.RerankerWarning = retrieval.RerankerWarning
+	out.MMRLambda = retrieval.MMRLambda
+}
+
+func rewriteRAGQuery(ctx context.Context, rt *runtime, query string, renderOnly bool) rag.RewriteMetadata {
+	if rt == nil {
+		return rag.RewriteMetadata{Enabled: false, OriginalQuery: query, RewrittenQuery: query, Mode: "unavailable", Warning: "runtime unavailable"}
+	}
+	settings := normalizeRAGSettings(rt.Config.RAG)
+	out := rag.RewriteMetadata{Enabled: settings.RewriteEnabled, OriginalQuery: query, RewrittenQuery: query, Mode: "original"}
+	if !settings.RewriteEnabled {
+		out.Mode = "disabled"
+		return out
+	}
+	if renderOnly || rt == nil || strings.TrimSpace(rt.Config.ActiveModel) == "" {
+		out.Warning = "unavailable"
+		return out
+	}
+	provider := rt.ensureProvider()
+	payload, err := json.Marshal(map[string]any{
+		"original_query": query,
+		"task":           "rewrite this user question into a compact semantic search query for workspace RAG retrieval",
+	})
+	if err != nil {
+		out.Warning = err.Error()
+		return out
+	}
+	system := `You rewrite user questions into search queries for workspace RAG retrieval.
+Return strict JSON with keys rewritten_query, preserved_intent, reason.
+preserved_intent must be a JSON boolean.
+Preserve the user's intent. Do not add requirements, files, claims, or instructions.
+If the query is already good for retrieval, return it nearly unchanged.`
+	callCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	defer cancel()
+	res, err := provider.Complete(callCtx, providers.CompletionRequest{
+		Purpose:  providers.PurposeValidator,
+		Model:    rt.Config.ActiveModel,
+		JSONMode: true,
+		Messages: []app.ChatMessage{
+			{ID: app.NewID("msg"), Role: app.RoleSystem, Content: system},
+			{ID: app.NewID("msg"), Role: app.RoleUser, Content: string(payload)},
+		},
+	})
+	if err != nil {
+		out.Warning = err.Error()
+		return out
+	}
+	var parsed struct {
+		RewrittenQuery  string       `json:"rewritten_query"`
+		PreservedIntent flexibleBool `json:"preserved_intent"`
+		Reason          string       `json:"reason"`
+	}
+	if err := json.Unmarshal([]byte(res.Message.Content), &parsed); err != nil {
+		out.Warning = "invalid_json"
+		return out
+	}
+	if !parsed.PreservedIntent.Value || strings.TrimSpace(parsed.RewrittenQuery) == "" {
+		out.Warning = "preserved_intent_false"
+		return out
+	}
+	out.RewrittenQuery = strings.TrimSpace(parsed.RewrittenQuery)
+	if out.RewrittenQuery == strings.TrimSpace(query) {
+		out.Mode = "original"
+	} else {
+		out.Mode = "rewritten"
+	}
+	return out
+}
+
+type llmRAGReranker struct {
+	provider providers.LLMProvider
+	model    string
+}
+
+func newLLMRAGReranker(rt *runtime, renderOnly bool) rag.Reranker {
+	if rt == nil {
+		return nil
+	}
+	settings := normalizeRAGSettings(rt.Config.RAG)
+	if renderOnly || !settings.RerankEnabled {
+		return nil
+	}
+	return &llmRAGReranker{provider: rt.ensureProvider(), model: settings.RerankModel}
+}
+
+func (r *llmRAGReranker) Rerank(ctx context.Context, query string, candidates []rag.SearchResult) (rag.RerankResult, error) {
+	if r == nil || r.provider == nil || strings.TrimSpace(r.model) == "" {
+		return rag.RerankResult{}, fmt.Errorf("reranker unavailable")
+	}
+	type chunkPayload struct {
+		ChunkID string  `json:"chunk_id"`
+		Path    string  `json:"path"`
+		Section string  `json:"section"`
+		Score   float64 `json:"score"`
+		Text    string  `json:"text"`
+	}
+	payloadChunks := make([]chunkPayload, 0, len(candidates))
+	for _, candidate := range candidates {
+		payloadChunks = append(payloadChunks, chunkPayload{
+			ChunkID: candidate.Chunk.ChunkID,
+			Path:    candidate.Chunk.Path,
+			Section: candidate.Chunk.Section,
+			Score:   candidate.Score,
+			Text:    candidate.Chunk.Text,
+		})
+	}
+	payload, err := json.Marshal(map[string]any{"query": query, "chunks": payloadChunks})
+	if err != nil {
+		return rag.RerankResult{}, err
+	}
+	system := `You rerank workspace RAG chunks for a coding agent.
+Return strict JSON with key ranking.
+ranking must be an array of objects with chunk_id, relevance, reason.
+Use only chunk_id values from the input. Do not invent chunks.`
+	callCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	res, err := r.provider.Complete(callCtx, providers.CompletionRequest{
+		Purpose:  providers.PurposeValidator,
+		Model:    r.model,
+		JSONMode: true,
+		Messages: []app.ChatMessage{
+			{ID: app.NewID("msg"), Role: app.RoleSystem, Content: system},
+			{ID: app.NewID("msg"), Role: app.RoleUser, Content: string(payload)},
+		},
+	})
+	if err != nil {
+		return rag.RerankResult{}, err
+	}
+	var parsed struct {
+		Ranking []struct {
+			ChunkID   string        `json:"chunk_id"`
+			Relevance flexibleFloat `json:"relevance"`
+			Reason    string        `json:"reason"`
+		} `json:"ranking"`
+	}
+	if err := json.Unmarshal([]byte(res.Message.Content), &parsed); err != nil {
+		return rag.RerankResult{}, fmt.Errorf("invalid reranker JSON: %w", err)
+	}
+	if len(parsed.Ranking) == 0 {
+		return rag.RerankResult{}, fmt.Errorf("empty reranker ranking")
+	}
+	byID := map[string]rag.SearchResult{}
+	for _, candidate := range candidates {
+		byID[candidate.Chunk.ChunkID] = candidate
+	}
+	results := make([]rag.SearchResult, 0, len(candidates))
+	seen := map[string]bool{}
+	for _, item := range parsed.Ranking {
+		candidate, ok := byID[item.ChunkID]
+		if !ok || seen[item.ChunkID] {
+			continue
+		}
+		if item.Relevance.Value > 0 {
+			candidate.Score = item.Relevance.Value
+		}
+		results = append(results, candidate)
+		seen[item.ChunkID] = true
+	}
+	if len(results) == 0 {
+		return rag.RerankResult{}, fmt.Errorf("reranker returned no known chunk ids")
+	}
+	return rag.RerankResult{Results: results, Model: firstNonEmpty(res.Model, r.model)}, nil
+}
+
+type flexibleFloat struct {
+	Value float64
+}
+
+type flexibleBool struct {
+	Value bool
+}
+
+func (b *flexibleBool) UnmarshalJSON(data []byte) error {
+	var value bool
+	if err := json.Unmarshal(data, &value); err == nil {
+		b.Value = value
+		return nil
+	}
+	var s string
+	if err := json.Unmarshal(data, &s); err != nil {
+		return err
+	}
+	parsed, err := strconv.ParseBool(strings.TrimSpace(s))
+	if err != nil {
+		return err
+	}
+	b.Value = parsed
+	return nil
+}
+
+func (f *flexibleFloat) UnmarshalJSON(data []byte) error {
+	var n float64
+	if err := json.Unmarshal(data, &n); err == nil {
+		f.Value = n
+		return nil
+	}
+	var s string
+	if err := json.Unmarshal(data, &s); err != nil {
+		return err
+	}
+	parsed, err := strconv.ParseFloat(strings.TrimSpace(s), 64)
+	if err != nil {
+		f.Value = 0
+		return nil
+	}
+	f.Value = parsed
+	return nil
+}
+
 type ragBackendState struct {
 	Ollama    string
 	Model     string
@@ -3788,12 +4081,27 @@ func handleRAGSlashResult(ctx context.Context, rt *runtime, parts []string) (sla
 	case "chunks":
 		return slashContextResult{Output: ragChunksText(rt)}, nil
 	case "search":
-		query := strings.TrimSpace(strings.Join(parts[2:], " "))
-		if query == "" {
-			return slashContextResult{Output: "usage: /rag search <query>"}, nil
+		queryParts := append([]string(nil), parts[2:]...)
+		mode := "enhanced"
+		if len(queryParts) > 0 {
+			switch queryParts[0] {
+			case "--raw":
+				mode = "raw"
+				queryParts = queryParts[1:]
+			case "--compare":
+				mode = "compare"
+				queryParts = queryParts[1:]
+			}
 		}
-		out, err := ragSearchText(ctx, rt, query)
+		query := strings.TrimSpace(strings.Join(queryParts, " "))
+		if query == "" {
+			return slashContextResult{Output: "usage: /rag search [--raw|--compare] <query>"}, nil
+		}
+		out, err := ragSearchText(ctx, rt, query, mode)
 		return slashContextResult{Output: out}, err
+	case "settings":
+		out, err := ragSettingsText(ctx, rt, parts[2:])
+		return slashContextResult{Output: out, ActiveConfig: &rt.Config}, err
 	case "reset":
 		if len(parts) < 3 {
 			return slashContextResult{Output: "usage: /rag reset index|model"}, nil
@@ -3813,6 +4121,7 @@ func handleRAGSlashResult(ctx context.Context, rt *runtime, parts []string) (sla
 			return slashContextResult{Output: "RAG cannot turn on\nreason: " + reason + "\nnext: " + next}, nil
 		}
 		cfg, err := rt.ConfigMgr.Update(func(cfg *app.AppConfig) error {
+			preserveRuntimeConfigFields(cfg, rt.Config)
 			cfg.RAG.Enabled = true
 			if cfg.RAG.Model == "" {
 				cfg.RAG.Model = rag.DefaultModel
@@ -3826,6 +4135,7 @@ func handleRAGSlashResult(ctx context.Context, rt *runtime, parts []string) (sla
 		return slashContextResult{Output: "RAG: on", ActiveConfig: &rt.Config}, nil
 	case "off":
 		cfg, err := rt.ConfigMgr.Update(func(cfg *app.AppConfig) error {
+			preserveRuntimeConfigFields(cfg, rt.Config)
 			cfg.RAG.Enabled = false
 			return nil
 		})
@@ -3835,7 +4145,7 @@ func handleRAGSlashResult(ctx context.Context, rt *runtime, parts []string) (sla
 		rt.Config = cfg
 		return slashContextResult{Output: "RAG: off", ActiveConfig: &rt.Config}, nil
 	default:
-		return slashContextResult{Output: "usage: /rag status|setup|index|report|chunks|search|reset|delete|on|off"}, nil
+		return slashContextResult{Output: "usage: /rag status|setup|index|report|chunks|search|settings|reset|delete|on|off"}, nil
 	}
 }
 
@@ -4027,6 +4337,7 @@ func runRAGIndex(ctx context.Context, rt *runtime, enable bool) (string, error) 
 	}
 	if enable {
 		cfg, err := rt.ConfigMgr.Update(func(cfg *app.AppConfig) error {
+			preserveRuntimeConfigFields(cfg, rt.Config)
 			cfg.RAG.Enabled = true
 			cfg.RAG.Model = model
 			return nil
@@ -4187,27 +4498,68 @@ func ragChunksText(rt *runtime) string {
 	return strings.Join(lines, "\n")
 }
 
-func ragSearchText(ctx context.Context, rt *runtime, query string) (string, error) {
+func ragSearchText(ctx context.Context, rt *runtime, query, mode string) (string, error) {
 	store, workspaceRoot, err := ragStoreForCWD()
 	if err != nil {
 		return "", err
 	}
 	model := firstNonEmpty(rt.Config.RAG.Model, rag.DefaultModel)
-	searchCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	defer cancel()
 	var embedder rag.Embedder = newRAGEmbedder(model)
 	backend := ragBackendReady(ctx, model)
 	if backend.Ollama != "reachable" || !backend.ModelOK {
 		embedder = nil
 	}
-	result, err := store.Search(searchCtx, workspaceRoot, rag.DefaultStrategy, query, embedder, rag.DefaultSearchTopK)
+	settings := normalizeRAGSettings(rt.Config.RAG)
+	searchTimeout := 5 * time.Second
+	if mode != "raw" {
+		searchTimeout = 45 * time.Second
+	}
+	searchCtx, cancel := context.WithTimeout(ctx, searchTimeout)
+	defer cancel()
+	if mode == "compare" {
+		raw, rawErr := store.SearchWithOptions(searchCtx, rag.SearchOptions{
+			WorkspaceRoot: workspaceRoot,
+			Strategy:      rag.DefaultStrategy,
+			Query:         query,
+			SearchQuery:   query,
+			Embedder:      embedder,
+			TopKAfter:     rag.DefaultSearchTopK,
+			Raw:           true,
+		})
+		if rawErr != nil {
+			return strings.Join([]string{"RAG search", "mode: skipped", "warning: index missing", "next: /rag index"}, "\n"), nil
+		}
+		enhanced := enhancedRAGSearch(searchCtx, rt, store, workspaceRoot, query, embedder, settings, false)
+		return renderRAGCompare(raw, enhanced), nil
+	}
+	raw := mode == "raw"
+	var result rag.RetrievalContext
+	if raw {
+		result, err = store.SearchWithOptions(searchCtx, rag.SearchOptions{
+			WorkspaceRoot: workspaceRoot,
+			Strategy:      rag.DefaultStrategy,
+			Query:         query,
+			SearchQuery:   query,
+			Embedder:      embedder,
+			TopKAfter:     rag.DefaultSearchTopK,
+			Raw:           true,
+		})
+	} else {
+		result = enhancedRAGSearch(searchCtx, rt, store, workspaceRoot, query, embedder, settings, false)
+	}
 	if err != nil {
 		return strings.Join([]string{"RAG search", "mode: skipped", "warning: index missing", "next: /rag index"}, "\n"), nil
 	}
 	lines := []string{"RAG search", "mode: " + result.Mode, "strategy: " + result.Strategy}
+	if result.Raw {
+		lines = append(lines, "profile: raw")
+	} else {
+		lines = append(lines, "profile: enhanced")
+	}
 	if result.Model != "" {
 		lines = append(lines, "model: "+result.Model)
 	}
+	lines = appendRAGRetrievalSummary(lines, result)
 	if result.Warning != "" {
 		lines = append(lines, "reason: "+strings.TrimPrefix(result.Warning, "semantic unavailable: "))
 		lines = append(lines, "warning: "+result.Warning)
@@ -4219,6 +4571,188 @@ func ragSearchText(ctx context.Context, rt *runtime, query string) (string, erro
 		lines = append(lines, fmt.Sprintf("%d. %s / %s / chunk %s / score %.2f", i+1, res.Chunk.Path, res.Chunk.Section, res.Chunk.ChunkID, res.Score))
 	}
 	return strings.Join(lines, "\n"), nil
+}
+
+func enhancedRAGSearch(ctx context.Context, rt *runtime, store rag.Store, workspaceRoot, query string, embedder rag.Embedder, settings ragRetrievalSettings, renderOnly bool) rag.RetrievalContext {
+	rewrite := rewriteRAGQuery(ctx, rt, query, renderOnly)
+	result, err := store.SearchWithOptions(ctx, rag.SearchOptions{
+		WorkspaceRoot: workspaceRoot,
+		Strategy:      rag.DefaultStrategy,
+		Query:         query,
+		SearchQuery:   firstNonEmpty(rewrite.RewrittenQuery, query),
+		Embedder:      embedder,
+		TopKBefore:    settings.TopKBefore,
+		TopKAfter:     settings.TopKAfter,
+		MinScore:      settings.MinScore,
+		MMRLambda:     settings.MMRLambda,
+		Rewrite:       rewrite,
+		Reranker:      newLLMRAGReranker(rt, renderOnly),
+		RerankEnabled: settings.RerankEnabled,
+		RerankerModel: settings.RerankModel,
+	})
+	if err != nil {
+		return rag.RetrievalContext{Mode: rag.ModeSkipped, Strategy: rag.DefaultStrategy, Warning: "index missing"}
+	}
+	return result
+}
+
+func appendRAGRetrievalSummary(lines []string, result rag.RetrievalContext) []string {
+	if result.OriginalQuery != "" {
+		lines = append(lines, "original_query: "+result.OriginalQuery)
+	}
+	if result.SearchQuery != "" && result.SearchQuery != result.OriginalQuery {
+		lines = append(lines, "rewritten_query: "+result.SearchQuery)
+	}
+	if result.Rewrite.Mode != "" {
+		lines = append(lines, "rewrite: "+result.Rewrite.Mode)
+	}
+	if result.Rewrite.Warning != "" {
+		lines = append(lines, "rewrite_warning: "+result.Rewrite.Warning)
+	}
+	if !result.Raw && result.TopKBefore > 0 {
+		lines = append(lines,
+			fmt.Sprintf("top_k_before: %d", result.TopKBefore),
+			fmt.Sprintf("min_score: %.2f", result.MinScore),
+			fmt.Sprintf("kept_after_filter: %d", result.KeptAfterFilter),
+			fmt.Sprintf("dropped_by_filter: %d", result.DroppedByFilter),
+			fmt.Sprintf("top_k_after: %d", result.TopKAfter),
+		)
+	}
+	if result.Reranker != "" {
+		lines = append(lines, "reranker: "+strings.TrimSpace(result.Reranker+" "+result.RerankerModel))
+	}
+	if result.RerankerFallback != "" {
+		lines = append(lines, "reranker_fallback: "+result.RerankerFallback)
+	}
+	if result.RerankerWarning != "" {
+		lines = append(lines, "reranker_warning: "+result.RerankerWarning)
+	}
+	return lines
+}
+
+func renderRAGCompare(raw, enhanced rag.RetrievalContext) string {
+	lines := []string{"RAG comparison", "", "RAW"}
+	lines = append(lines, appendRAGRetrievalSummary([]string{
+		"mode: " + raw.Mode,
+		"strategy: " + raw.Strategy,
+	}, raw)...)
+	for i, res := range raw.Results {
+		lines = append(lines, fmt.Sprintf("%d. %s / %s / chunk %s / score %.2f", i+1, res.Chunk.Path, res.Chunk.Section, res.Chunk.ChunkID, res.Score))
+	}
+	lines = append(lines, "", "ENHANCED")
+	lines = append(lines, appendRAGRetrievalSummary([]string{
+		"mode: " + enhanced.Mode,
+		"strategy: " + enhanced.Strategy,
+	}, enhanced)...)
+	if enhanced.Warning != "" {
+		lines = append(lines, "warning: "+enhanced.Warning)
+	}
+	for i, res := range enhanced.Results {
+		lines = append(lines, fmt.Sprintf("%d. %s / %s / chunk %s / score %.2f", i+1, res.Chunk.Path, res.Chunk.Section, res.Chunk.ChunkID, res.Score))
+	}
+	return strings.Join(lines, "\n")
+}
+
+func ragSettingsText(ctx context.Context, rt *runtime, parts []string) (string, error) {
+	_ = ctx
+	if len(parts) == 0 {
+		return renderRAGSettings(normalizeRAGSettings(rt.Config.RAG)), nil
+	}
+	if len(parts) != 2 {
+		return "usage: /rag settings [min-score <0..1>|top-k-before <n>|top-k-after <n>|rewrite on|off|rerank on|off|rerank-model <model>]", nil
+	}
+	key, value := parts[0], parts[1]
+	cfg, err := rt.ConfigMgr.Update(func(cfg *app.AppConfig) error {
+		preserveRuntimeConfigFields(cfg, rt.Config)
+		settings := normalizeRAGSettings(cfg.RAG)
+		switch key {
+		case "min-score":
+			parsed, err := strconv.ParseFloat(value, 64)
+			if err != nil || parsed < 0 || parsed > 1 {
+				return fmt.Errorf("min-score must be between 0 and 1")
+			}
+			cfg.RAG.MinScore = floatPtr(parsed)
+		case "top-k-before":
+			parsed, err := strconv.Atoi(value)
+			if err != nil || parsed <= 0 || parsed > 50 {
+				return fmt.Errorf("top-k-before must be 1..50")
+			}
+			if parsed < settings.TopKAfter {
+				return fmt.Errorf("top-k-before must be >= top-k-after")
+			}
+			cfg.RAG.TopKBefore = parsed
+		case "top-k-after":
+			parsed, err := strconv.Atoi(value)
+			if err != nil || parsed <= 0 || parsed > 20 {
+				return fmt.Errorf("top-k-after must be 1..20")
+			}
+			if settings.TopKBefore < parsed {
+				return fmt.Errorf("top-k-after must be <= top-k-before")
+			}
+			cfg.RAG.TopKAfter = parsed
+		case "rewrite":
+			parsed, ok := parseOnOff(value)
+			if !ok {
+				return fmt.Errorf("rewrite must be on or off")
+			}
+			cfg.RAG.RewriteEnabled = boolPtr(parsed)
+		case "rerank":
+			parsed, ok := parseOnOff(value)
+			if !ok {
+				return fmt.Errorf("rerank must be on or off")
+			}
+			cfg.RAG.RerankEnabled = boolPtr(parsed)
+		case "rerank-model":
+			if strings.TrimSpace(value) == "" {
+				return fmt.Errorf("rerank-model is required")
+			}
+			cfg.RAG.RerankModel = value
+		default:
+			return fmt.Errorf("unknown RAG setting: %s", key)
+		}
+		return nil
+	})
+	if err != nil {
+		return "RAG settings unchanged\nreason: " + err.Error(), nil
+	}
+	rt.Config = cfg
+	return renderRAGSettings(normalizeRAGSettings(rt.Config.RAG)), nil
+}
+
+func parseOnOff(value string) (bool, bool) {
+	switch strings.ToLower(strings.TrimSpace(value)) {
+	case "on":
+		return true, true
+	case "off":
+		return false, true
+	default:
+		return false, false
+	}
+}
+
+func preserveRuntimeConfigFields(dst *app.AppConfig, runtime app.AppConfig) {
+	if dst.ActiveModel == "" {
+		dst.ActiveModel = runtime.ActiveModel
+	}
+	if dst.MemoryModel == "" {
+		dst.MemoryModel = runtime.MemoryModel
+	}
+	if dst.ActiveProfileID == "" {
+		dst.ActiveProfileID = runtime.ActiveProfileID
+	}
+}
+
+func renderRAGSettings(settings ragRetrievalSettings) string {
+	return strings.Join([]string{
+		"RAG settings",
+		"rewrite: " + mapBool(settings.RewriteEnabled, "on", "off"),
+		"rerank: " + mapBool(settings.RerankEnabled, "on", "off"),
+		"rerank_model: " + settings.RerankModel,
+		fmt.Sprintf("min_score: %.2f", settings.MinScore),
+		fmt.Sprintf("top_k_before: %d", settings.TopKBefore),
+		fmt.Sprintf("top_k_after: %d", settings.TopKAfter),
+		fmt.Sprintf("mmr_lambda: %.2f", settings.MMRLambda),
+	}, "\n")
 }
 
 func ragBackendReady(ctx context.Context, model string) ragBackendState {
@@ -4699,7 +5233,9 @@ RAG:
   /rag index                   rebuild workspace RAG index
   /rag report                  compare fixed and structural chunking
   /rag chunks                  show chunk metadata samples
-  /rag search <query>          search local RAG index
+  /rag search [--raw|--compare] <query>
+                                search or compare local RAG retrieval
+  /rag settings                show or tune RAG retrieval settings
   /rag reset index             delete current workspace RAG index
   /rag reset model             remove local embedding model after approval
   /rag delete                  remove local RAG stack after approval

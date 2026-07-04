@@ -184,12 +184,27 @@ type favoriteToggledMsg struct {
 
 func Run(ctx context.Context, backend Backend, in io.Reader, out io.Writer) error {
 	m := NewModel(ctx, backend)
-	opts := []tea.ProgramOption{tea.WithInput(in), tea.WithOutput(out), tea.WithAltScreen()}
+	opts := []tea.ProgramOption{tea.WithInput(in), tea.WithOutput(out)}
+	if tuiAltScreenEnabled() {
+		opts = append(opts, tea.WithAltScreen())
+	}
 	if tuiMouseEnabled() {
 		opts = append(opts, tea.WithMouseCellMotion())
 	}
 	_, err := tea.NewProgram(m, opts...).Run()
 	return err
+}
+
+func tuiAltScreenEnabled() bool {
+	value := strings.ToLower(strings.TrimSpace(os.Getenv("CODINGWRITER_TUI_ALT_SCREEN")))
+	switch value {
+	case "", "1", "true", "yes", "on":
+		return true
+	case "0", "false", "no", "off":
+		return false
+	default:
+		return true
+	}
 }
 
 func tuiMouseEnabled() bool {
@@ -1246,7 +1261,8 @@ func slashCommandCatalog() []slashCommandItem {
 		{Command: "/rag index", Description: "rebuild workspace RAG index"},
 		{Command: "/rag report", Description: "compare fixed/structural chunking"},
 		{Command: "/rag chunks", Description: "show chunk metadata samples"},
-		{Command: "/rag search <query>", Description: "search local RAG index"},
+		{Command: "/rag search [--raw|--compare] <query>", Description: "search or compare local RAG retrieval"},
+		{Command: "/rag settings", Description: "show or tune RAG retrieval settings"},
 		{Command: "/rag reset index", Description: "delete workspace RAG index"},
 		{Command: "/rag reset model", Description: "remove local embedding model"},
 		{Command: "/rag delete", Description: "delete local RAG stack"},
@@ -1425,6 +1441,18 @@ func (m Model) ragView(width int) string {
 	}
 	lines := []string{section("RAG Context")}
 	lines = append(lines, fmt.Sprintf("mode: %s strategy: %s model: %s", emptyDash(m.ragContext.Mode), emptyDash(m.ragContext.Strategy), emptyDash(m.ragContext.Model)))
+	if m.ragContext.SearchQuery != "" && m.ragContext.SearchQuery != m.ragContext.OriginalQuery {
+		lines = append(lines, "query: "+safe(m.ragContext.SearchQuery))
+	}
+	if m.ragContext.TopKBefore > 0 {
+		lines = append(lines, fmt.Sprintf("filter: before=%d kept=%d after=%d min=%.2f", m.ragContext.CandidatesBefore, m.ragContext.KeptAfterFilter, m.ragContext.TopKAfter, m.ragContext.MinScore))
+	}
+	if m.ragContext.Reranker != "" {
+		lines = append(lines, "reranker: "+safe(strings.TrimSpace(m.ragContext.Reranker+" "+m.ragContext.RerankerModel)))
+	}
+	if m.ragContext.RerankerFallback != "" {
+		lines = append(lines, "fallback: "+safe(m.ragContext.RerankerFallback))
+	}
 	if m.ragContext.Warning != "" {
 		lines = append(lines, "warning: "+safe(m.ragContext.Warning))
 	}
@@ -1716,6 +1744,12 @@ func (m *Model) applyResponse(resp ChatResponse) {
 		detail := resp.RAGContext.Mode
 		if len(resp.RAGContext.Chunks) > 0 {
 			detail = fmt.Sprintf("%s, chunks=%d", detail, len(resp.RAGContext.Chunks))
+		}
+		if resp.RAGContext.Reranker != "" {
+			detail += ", reranker=" + resp.RAGContext.Reranker
+		}
+		if resp.RAGContext.TopKBefore > 0 {
+			detail += fmt.Sprintf(", kept=%d/%d", resp.RAGContext.KeptAfterFilter, resp.RAGContext.CandidatesBefore)
 		}
 		if resp.RAGContext.Warning != "" {
 			detail += ", " + resp.RAGContext.Warning

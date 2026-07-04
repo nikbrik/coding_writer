@@ -247,6 +247,12 @@ func defaultClassifierJSON(prompt string) string {
 
 func defaultValidatorJSON(prompt string) string {
 	lower := strings.ToLower(prompt)
+	if strings.Contains(lower, "you rewrite user questions into search queries for workspace rag retrieval") {
+		return `{"rewritten_query":"trusted verification evidence pipeline","preserved_intent":true,"reason":"fake RAG query rewrite"}`
+	}
+	if strings.Contains(lower, "you rerank workspace rag chunks for a coding agent") {
+		return fakeRAGRerankJSON(prompt)
+	}
 	if strings.Contains(lower, "you improve user prompts for an internal orchestrator") {
 		return `{"improved_prompt":"` + escapeJSON(promptImproverOriginalFromPrompt(prompt)) + `","preserved_intent":true,"added_requirements":[],"removed_requirements":[],"clarifications":[],"rationale":"fake prompt improvement"}`
 	}
@@ -308,6 +314,52 @@ func defaultValidatorJSON(prompt string) string {
 		return `{"action_kind":"` + action + `","transition_signal":"` + signal + `","confidence":0.8,"reason":"fake deterministic intent"}`
 	}
 	return `{"verdict":"pass","findings":[]}`
+}
+
+func fakeRAGRerankJSON(prompt string) string {
+	ids := extractJSONStrings(prompt, "chunk_id")
+	if len(ids) == 0 {
+		return `{"ranking":[]}`
+	}
+	var b strings.Builder
+	b.WriteString(`{"ranking":[`)
+	for i := len(ids) - 1; i >= 0; i-- {
+		if i != len(ids)-1 {
+			b.WriteString(",")
+		}
+		b.WriteString(`{"chunk_id":"`)
+		b.WriteString(escapeJSON(ids[i]))
+		b.WriteString(`","relevance":0.9,"reason":"fake rerank"}`)
+	}
+	b.WriteString(`]}`)
+	return b.String()
+}
+
+func extractJSONStrings(raw, key string) []string {
+	needle := `"` + key + `"`
+	var out []string
+	for {
+		idx := strings.Index(raw, needle)
+		if idx < 0 {
+			return out
+		}
+		raw = raw[idx+len(needle):]
+		colon := strings.Index(raw, ":")
+		if colon < 0 {
+			return out
+		}
+		raw = strings.TrimLeft(raw[colon+1:], " \t\r\n")
+		if !strings.HasPrefix(raw, `"`) {
+			continue
+		}
+		raw = raw[1:]
+		end := strings.Index(raw, `"`)
+		if end < 0 {
+			return out
+		}
+		out = append(out, raw[:end])
+		raw = raw[end+1:]
+	}
 }
 
 func fakeIntentNegatesTransition(userInput string) bool {

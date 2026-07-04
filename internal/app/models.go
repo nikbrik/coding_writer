@@ -230,17 +230,39 @@ type AppConfig struct {
 }
 
 type RAGConfig struct {
-	Enabled bool   `json:"enabled,omitempty"`
-	Model   string `json:"model,omitempty"`
+	Enabled        bool     `json:"enabled,omitempty"`
+	Model          string   `json:"model,omitempty"`
+	RewriteEnabled *bool    `json:"rewrite_enabled,omitempty"`
+	RerankEnabled  *bool    `json:"rerank_enabled,omitempty"`
+	RerankModel    string   `json:"rerank_model,omitempty"`
+	MinScore       *float64 `json:"min_score,omitempty"`
+	TopKBefore     int      `json:"top_k_before,omitempty"`
+	TopKAfter      int      `json:"top_k_after,omitempty"`
+	MMRLambda      float64  `json:"mmr_lambda,omitempty"`
 }
 
 type RAGContext struct {
-	Mode       string     `json:"mode"`
-	Strategy   string     `json:"strategy,omitempty"`
-	Model      string     `json:"model,omitempty"`
-	Warning    string     `json:"warning,omitempty"`
-	DurationMS int64      `json:"duration_ms,omitempty"`
-	Chunks     []RAGChunk `json:"chunks,omitempty"`
+	Mode             string     `json:"mode"`
+	Strategy         string     `json:"strategy,omitempty"`
+	Model            string     `json:"model,omitempty"`
+	Warning          string     `json:"warning,omitempty"`
+	DurationMS       int64      `json:"duration_ms,omitempty"`
+	OriginalQuery    string     `json:"original_query,omitempty"`
+	SearchQuery      string     `json:"search_query,omitempty"`
+	RewriteMode      string     `json:"rewrite_mode,omitempty"`
+	RewriteWarning   string     `json:"rewrite_warning,omitempty"`
+	MinScore         float64    `json:"min_score,omitempty"`
+	TopKBefore       int        `json:"top_k_before,omitempty"`
+	TopKAfter        int        `json:"top_k_after,omitempty"`
+	CandidatesBefore int        `json:"candidates_before,omitempty"`
+	KeptAfterFilter  int        `json:"kept_after_filter,omitempty"`
+	DroppedByFilter  int        `json:"dropped_by_filter,omitempty"`
+	Reranker         string     `json:"reranker,omitempty"`
+	RerankerModel    string     `json:"reranker_model,omitempty"`
+	RerankerFallback string     `json:"reranker_fallback,omitempty"`
+	RerankerWarning  string     `json:"reranker_warning,omitempty"`
+	MMRLambda        float64    `json:"mmr_lambda,omitempty"`
+	Chunks           []RAGChunk `json:"chunks,omitempty"`
 }
 
 type RAGChunk struct {

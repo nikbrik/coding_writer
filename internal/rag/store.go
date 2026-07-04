@@ -170,42 +170,234 @@ func (s Store) IsStale(workspaceRoot string) (bool, string) {
 }
 
 func (s Store) Search(ctx context.Context, workspaceRoot, strategy, query string, embedder Embedder, topK int) (RetrievalContext, error) {
-	if topK <= 0 {
-		topK = DefaultSearchTopK
-	}
+	return s.SearchWithOptions(ctx, SearchOptions{
+		WorkspaceRoot: workspaceRoot,
+		Strategy:      strategy,
+		Query:         query,
+		SearchQuery:   query,
+		Embedder:      embedder,
+		TopKBefore:    topK,
+		TopKAfter:     topK,
+		MinScore:      -1,
+		Raw:           true,
+	})
+}
+
+func (s Store) SearchWithOptions(ctx context.Context, opts SearchOptions) (RetrievalContext, error) {
+	opts = normalizeSearchOptions(opts)
 	start := nowMillis()
-	chunks, err := s.LoadChunks(workspaceRoot, strategy)
+	chunks, err := s.LoadChunks(opts.WorkspaceRoot, opts.Strategy)
 	if err != nil || len(chunks) == 0 {
-		return RetrievalContext{Mode: ModeSkipped, Strategy: strategy, Warning: "index missing"}, err
+		return RetrievalContext{Mode: ModeSkipped, Strategy: opts.Strategy, Warning: "index missing"}, err
 	}
-	if embedder == nil {
-		return lexical(query, chunks, strategy, "semantic unavailable: embedding model missing", topK, start), nil
+	if opts.Embedder == nil {
+		return lexical(opts.SearchQuery, chunks, opts.Strategy, "semantic unavailable: embedding model missing", opts.TopKAfter, start), nil
 	}
-	embeddings, err := s.LoadEmbeddings(workspaceRoot, strategy)
+	embeddings, err := s.LoadEmbeddings(opts.WorkspaceRoot, opts.Strategy)
 	if err != nil || len(embeddings) == 0 {
-		return lexical(query, chunks, strategy, "semantic unavailable: embeddings missing", topK, start), nil
+		return lexical(opts.SearchQuery, chunks, opts.Strategy, "semantic unavailable: embeddings missing", opts.TopKAfter, start), nil
 	}
-	queryVecs, err := embedder.Embed(ctx, []string{query})
+	queryVecs, err := opts.Embedder.Embed(ctx, []string{opts.SearchQuery})
 	if err != nil || len(queryVecs) == 0 {
-		return lexical(query, chunks, strategy, "semantic unavailable: "+errString(err), topK, start), nil
+		return lexical(opts.SearchQuery, chunks, opts.Strategy, "semantic unavailable: "+errString(err), opts.TopKAfter, start), nil
 	}
 	byID := map[string]Chunk{}
 	for _, ch := range chunks {
 		byID[ch.ChunkID] = ch
 	}
+	embByID := map[string]Embedding{}
 	results := make([]SearchResult, 0, len(embeddings))
 	for _, emb := range embeddings {
 		ch, ok := byID[emb.ChunkID]
 		if !ok {
 			continue
 		}
+		embByID[emb.ChunkID] = emb
 		results = append(results, SearchResult{Chunk: ch, Score: Cosine(queryVecs[0], emb.Vector)})
 	}
 	sort.Slice(results, func(i, j int) bool { return results[i].Score > results[j].Score })
-	if len(results) > topK {
-		results = results[:topK]
+	if opts.Raw {
+		if len(results) > opts.TopKAfter {
+			results = results[:opts.TopKAfter]
+		}
+		return RetrievalContext{
+			Mode:             ModeSemantic,
+			Strategy:         opts.Strategy,
+			Model:            opts.Embedder.Model(),
+			DurationMS:       nowMillis() - start,
+			OriginalQuery:    opts.Query,
+			SearchQuery:      opts.SearchQuery,
+			Raw:              true,
+			TopKAfter:        opts.TopKAfter,
+			CandidatesBefore: len(results),
+			Results:          results,
+		}, nil
 	}
-	return RetrievalContext{Mode: ModeSemantic, Strategy: strategy, Model: embedder.Model(), DurationMS: nowMillis() - start, Results: results}, nil
+	candidateTotal := len(results)
+	if len(results) > opts.TopKBefore {
+		results = results[:opts.TopKBefore]
+	}
+	candidatesBefore := len(results)
+	filtered := make([]SearchResult, 0, len(results))
+	for _, result := range results {
+		if result.Score >= opts.MinScore {
+			filtered = append(filtered, result)
+		}
+	}
+	dropped := candidatesBefore - len(filtered)
+	out := RetrievalContext{
+		Mode:             ModeSemantic,
+		Strategy:         opts.Strategy,
+		Model:            opts.Embedder.Model(),
+		DurationMS:       nowMillis() - start,
+		OriginalQuery:    opts.Query,
+		SearchQuery:      opts.SearchQuery,
+		Rewrite:          opts.Rewrite,
+		MinScore:         opts.MinScore,
+		TopKBefore:       opts.TopKBefore,
+		TopKAfter:        opts.TopKAfter,
+		CandidatesBefore: candidatesBefore,
+		KeptAfterFilter:  len(filtered),
+		DroppedByFilter:  dropped,
+		Reranker:         "none",
+		RerankerModel:    opts.RerankerModel,
+		MMRLambda:        opts.MMRLambda,
+	}
+	if candidateTotal == 0 || len(filtered) == 0 {
+		out.Mode = ModeSkipped
+		out.Warning = "RAG skipped: no chunks above min_score"
+		return out, nil
+	}
+	reranked := filtered
+	if opts.RerankEnabled && opts.Reranker != nil {
+		rerank, err := opts.Reranker.Rerank(ctx, opts.SearchQuery, filtered)
+		if err == nil && len(rerank.Results) > 0 {
+			reranked = completeRerankResults(rerank.Results, filtered)
+			out.Reranker = "llm"
+			if rerank.Model != "" {
+				out.RerankerModel = rerank.Model
+			}
+			out.RerankerWarning = rerank.Warning
+		} else {
+			reranked = mmrRerank(filtered, embByID, opts.TopKAfter, opts.MMRLambda)
+			out.Reranker = "mmr"
+			out.RerankerFallback = "llm_failed"
+			out.RerankerWarning = firstText(errString(err), rerank.Warning)
+		}
+	} else if opts.RerankEnabled {
+		reranked = mmrRerank(filtered, embByID, opts.TopKAfter, opts.MMRLambda)
+		out.Reranker = "mmr"
+		out.RerankerFallback = "llm_unavailable"
+	} else {
+		out.Reranker = "disabled"
+	}
+	if len(reranked) > opts.TopKAfter {
+		reranked = reranked[:opts.TopKAfter]
+	}
+	out.Results = reranked
+	out.DurationMS = nowMillis() - start
+	return out, nil
+}
+
+func normalizeSearchOptions(in SearchOptions) SearchOptions {
+	if in.Strategy == "" {
+		in.Strategy = DefaultStrategy
+	}
+	if strings.TrimSpace(in.SearchQuery) == "" {
+		in.SearchQuery = in.Query
+	}
+	if in.Raw {
+		if in.TopKAfter <= 0 {
+			in.TopKAfter = DefaultSearchTopK
+		}
+		if in.TopKBefore <= 0 {
+			in.TopKBefore = in.TopKAfter
+		}
+		return in
+	}
+	if in.TopKBefore <= 0 {
+		in.TopKBefore = DefaultTopKBefore
+	}
+	if in.TopKAfter <= 0 {
+		in.TopKAfter = DefaultSearchTopK
+	}
+	if in.TopKBefore < in.TopKAfter {
+		in.TopKBefore = in.TopKAfter
+	}
+	if in.MinScore < 0 {
+		in.MinScore = DefaultMinScore
+	}
+	if in.MinScore > 1 {
+		in.MinScore = 1
+	}
+	if in.MMRLambda <= 0 || in.MMRLambda > 1 {
+		in.MMRLambda = DefaultMMRLambda
+	}
+	if in.RerankerModel == "" {
+		in.RerankerModel = DefaultRerankModel
+	}
+	return in
+}
+
+func completeRerankResults(ranked, candidates []SearchResult) []SearchResult {
+	byID := map[string]SearchResult{}
+	for _, candidate := range candidates {
+		byID[candidate.Chunk.ChunkID] = candidate
+	}
+	seen := map[string]bool{}
+	out := make([]SearchResult, 0, len(candidates))
+	for _, result := range ranked {
+		id := result.Chunk.ChunkID
+		candidate, ok := byID[id]
+		if !ok || seen[id] {
+			continue
+		}
+		if result.Score != 0 {
+			candidate.Score = result.Score
+		}
+		out = append(out, candidate)
+		seen[id] = true
+	}
+	for _, candidate := range candidates {
+		if !seen[candidate.Chunk.ChunkID] {
+			out = append(out, candidate)
+		}
+	}
+	return out
+}
+
+func mmrRerank(candidates []SearchResult, embeddings map[string]Embedding, limit int, lambda float64) []SearchResult {
+	if limit <= 0 || limit > len(candidates) {
+		limit = len(candidates)
+	}
+	if lambda <= 0 || lambda > 1 {
+		lambda = DefaultMMRLambda
+	}
+	remaining := append([]SearchResult(nil), candidates...)
+	selected := make([]SearchResult, 0, limit)
+	for len(remaining) > 0 && len(selected) < limit {
+		bestIdx := 0
+		bestScore := -2.0
+		for i, candidate := range remaining {
+			diversityPenalty := 0.0
+			candidateEmb := embeddings[candidate.Chunk.ChunkID]
+			for _, chosen := range selected {
+				chosenEmb := embeddings[chosen.Chunk.ChunkID]
+				sim := Cosine(candidateEmb.Vector, chosenEmb.Vector)
+				if sim > diversityPenalty {
+					diversityPenalty = sim
+				}
+			}
+			mmr := lambda*candidate.Score - (1-lambda)*diversityPenalty
+			if i == 0 || mmr > bestScore {
+				bestScore = mmr
+				bestIdx = i
+			}
+		}
+		selected = append(selected, remaining[bestIdx])
+		remaining = append(remaining[:bestIdx], remaining[bestIdx+1:]...)
+	}
+	return selected
 }
 
 func lexical(query string, chunks []Chunk, strategy, warning string, topK int, start int64) RetrievalContext {
@@ -236,9 +428,18 @@ func itoa(n int) string {
 
 func errString(err error) string {
 	if err == nil {
-		return "unknown"
+		return ""
 	}
 	return err.Error()
+}
+
+func firstText(values ...string) string {
+	for _, value := range values {
+		if strings.TrimSpace(value) != "" {
+			return value
+		}
+	}
+	return ""
 }
 
 func nowMillis() int64 { return time.Now().UnixNano() / int64(time.Millisecond) }

@@ -155,6 +155,82 @@ func TestBuildIndexStoreAndSearch(t *testing.T) {
 	}
 }
 
+func TestSearchWithOptionsFiltersAndLimitsTopK(t *testing.T) {
+	root := t.TempDir()
+	storageRoot := filepath.Join(root, "storage")
+	workspace := filepath.Join(root, "workspace")
+	now := time.Date(2026, 7, 4, 12, 0, 0, 0, time.UTC)
+	chunks := []Chunk{
+		testChunk("chunk_a", "a.md", "A", now),
+		testChunk("chunk_b", "b.md", "B", now),
+		testChunk("chunk_c", "c.md", "C", now),
+	}
+	embeddings := []Embedding{
+		testEmbedding("chunk_a", []float64{1, 0}, now),
+		testEmbedding("chunk_b", []float64{0.8, 0.2}, now),
+		testEmbedding("chunk_c", []float64{0, 1}, now),
+	}
+	if _, err := (Store{Root: storageRoot}).WriteIndex(context.Background(), IndexOptions{WorkspaceRoot: workspace, StorageRoot: storageRoot, Now: now}, []Document{{Path: "a.md", SHA256: "a"}}, chunks, chunks, embeddings, embeddings, Report{}); err != nil {
+		t.Fatal(err)
+	}
+	ctx, err := (Store{Root: storageRoot}).SearchWithOptions(context.Background(), SearchOptions{
+		WorkspaceRoot: workspace,
+		Strategy:      StrategyStructural,
+		Query:         "alpha",
+		SearchQuery:   "alpha",
+		Embedder:      staticEmbedder{vec: []float64{1, 0}},
+		TopKBefore:    3,
+		TopKAfter:     1,
+		MinScore:      0.75,
+		RerankEnabled: false,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ctx.Mode != ModeSemantic || ctx.CandidatesBefore != 3 || ctx.KeptAfterFilter != 2 || ctx.DroppedByFilter != 1 {
+		t.Fatalf("bad filter metadata: %#v", ctx)
+	}
+	if len(ctx.Results) != 1 || ctx.Results[0].Chunk.ChunkID != "chunk_a" {
+		t.Fatalf("expected top filtered result chunk_a, got %#v", ctx.Results)
+	}
+}
+
+func TestSearchWithOptionsRerankerFailureFallsBackToMMR(t *testing.T) {
+	root := t.TempDir()
+	storageRoot := filepath.Join(root, "storage")
+	workspace := filepath.Join(root, "workspace")
+	now := time.Date(2026, 7, 4, 12, 0, 0, 0, time.UTC)
+	chunks := []Chunk{
+		testChunk("chunk_a", "a.md", "A", now),
+		testChunk("chunk_b", "b.md", "B", now),
+	}
+	embeddings := []Embedding{
+		testEmbedding("chunk_a", []float64{1, 0}, now),
+		testEmbedding("chunk_b", []float64{0.9, 0.1}, now),
+	}
+	if _, err := (Store{Root: storageRoot}).WriteIndex(context.Background(), IndexOptions{WorkspaceRoot: workspace, StorageRoot: storageRoot, Now: now}, []Document{{Path: "a.md", SHA256: "a"}}, chunks, chunks, embeddings, embeddings, Report{}); err != nil {
+		t.Fatal(err)
+	}
+	ctx, err := (Store{Root: storageRoot}).SearchWithOptions(context.Background(), SearchOptions{
+		WorkspaceRoot: workspace,
+		Strategy:      StrategyStructural,
+		Query:         "alpha",
+		SearchQuery:   "alpha",
+		Embedder:      staticEmbedder{vec: []float64{1, 0}},
+		TopKBefore:    2,
+		TopKAfter:     2,
+		MinScore:      0.1,
+		RerankEnabled: true,
+		Reranker:      failingReranker{},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ctx.Reranker != "mmr" || ctx.RerankerFallback != "llm_failed" || len(ctx.Results) != 2 {
+		t.Fatalf("expected MMR fallback, got %#v", ctx)
+	}
+}
+
 func TestEmbedChunksBatchesLargeChunkSets(t *testing.T) {
 	chunks := make([]Chunk, 0, embeddingBatchSize+3)
 	for i := 0; i < embeddingBatchSize+3; i++ {
@@ -263,4 +339,54 @@ func (e *batchRecordingEmbedder) Embed(ctx context.Context, texts []string) ([][
 		out = append(out, []float64{float64(i + 1), 1})
 	}
 	return out, nil
+}
+
+type staticEmbedder struct {
+	vec []float64
+}
+
+func (e staticEmbedder) Model() string    { return "test/model" }
+func (e staticEmbedder) Provider() string { return "test" }
+
+func (e staticEmbedder) Embed(ctx context.Context, texts []string) ([][]float64, error) {
+	out := make([][]float64, 0, len(texts))
+	for range texts {
+		out = append(out, Normalize(e.vec))
+	}
+	return out, nil
+}
+
+type failingReranker struct{}
+
+func (failingReranker) Rerank(ctx context.Context, query string, candidates []SearchResult) (RerankResult, error) {
+	return RerankResult{}, context.Canceled
+}
+
+func testChunk(id, path, section string, now time.Time) Chunk {
+	return Chunk{
+		ChunkID:            id,
+		Strategy:           StrategyStructural,
+		Source:             "workspace",
+		Path:               path,
+		Title:              path,
+		Section:            section,
+		StartLine:          1,
+		EndLine:            1,
+		Text:               section + " text",
+		TokenCountEstimate: 2,
+		ContentSHA256:      id,
+		CreatedAt:          now,
+	}
+}
+
+func testEmbedding(id string, vec []float64, now time.Time) Embedding {
+	return Embedding{
+		ChunkID:       id,
+		Model:         "test/model",
+		Provider:      "test",
+		Dimension:     len(vec),
+		Vector:        Normalize(vec),
+		ContentSHA256: id,
+		CreatedAt:     now,
+	}
 }

@@ -1,6 +1,9 @@
 package rag
 
-import "time"
+import (
+	"context"
+	"time"
+)
 
 const (
 	DefaultModel         = "bge-m3"
@@ -15,6 +18,10 @@ const (
 	DefaultOverlapTokens = 100
 	DefaultMaxFileBytes  = 512 * 1024
 	DefaultSearchTopK    = 5
+	DefaultTopKBefore    = 12
+	DefaultMinScore      = 0.25
+	DefaultMMRLambda     = 0.70
+	DefaultRerankModel   = "google/gemini-3.1-flash-lite"
 	defaultEmbeddingDim  = 64
 )
 
@@ -137,13 +144,63 @@ type SearchResult struct {
 	Score float64 `json:"score"`
 }
 
+type SearchOptions struct {
+	WorkspaceRoot string
+	Strategy      string
+	Query         string
+	SearchQuery   string
+	Embedder      Embedder
+	TopKBefore    int
+	TopKAfter     int
+	MinScore      float64
+	MMRLambda     float64
+	Raw           bool
+	Rewrite       RewriteMetadata
+	Reranker      Reranker
+	RerankEnabled bool
+	RerankerModel string
+}
+
+type RewriteMetadata struct {
+	Enabled        bool   `json:"enabled,omitempty"`
+	OriginalQuery  string `json:"original_query,omitempty"`
+	RewrittenQuery string `json:"rewritten_query,omitempty"`
+	Mode           string `json:"mode,omitempty"`
+	Warning        string `json:"warning,omitempty"`
+}
+
+type Reranker interface {
+	Rerank(ctx context.Context, query string, candidates []SearchResult) (RerankResult, error)
+}
+
+type RerankResult struct {
+	Results []SearchResult `json:"results"`
+	Model   string         `json:"model,omitempty"`
+	Warning string         `json:"warning,omitempty"`
+}
+
 type RetrievalContext struct {
-	Mode       string         `json:"mode"`
-	Strategy   string         `json:"strategy"`
-	Model      string         `json:"model,omitempty"`
-	Warning    string         `json:"warning,omitempty"`
-	DurationMS int64          `json:"duration_ms,omitempty"`
-	Results    []SearchResult `json:"results,omitempty"`
+	Mode             string          `json:"mode"`
+	Strategy         string          `json:"strategy"`
+	Model            string          `json:"model,omitempty"`
+	Warning          string          `json:"warning,omitempty"`
+	DurationMS       int64           `json:"duration_ms,omitempty"`
+	OriginalQuery    string          `json:"original_query,omitempty"`
+	SearchQuery      string          `json:"search_query,omitempty"`
+	Rewrite          RewriteMetadata `json:"rewrite,omitempty"`
+	Raw              bool            `json:"raw,omitempty"`
+	MinScore         float64         `json:"min_score,omitempty"`
+	TopKBefore       int             `json:"top_k_before,omitempty"`
+	TopKAfter        int             `json:"top_k_after,omitempty"`
+	CandidatesBefore int             `json:"candidates_before,omitempty"`
+	KeptAfterFilter  int             `json:"kept_after_filter,omitempty"`
+	DroppedByFilter  int             `json:"dropped_by_filter,omitempty"`
+	Reranker         string          `json:"reranker,omitempty"`
+	RerankerModel    string          `json:"reranker_model,omitempty"`
+	RerankerFallback string          `json:"reranker_fallback,omitempty"`
+	RerankerWarning  string          `json:"reranker_warning,omitempty"`
+	MMRLambda        float64         `json:"mmr_lambda,omitempty"`
+	Results          []SearchResult  `json:"results,omitempty"`
 }
 
 type IndexOptions struct {

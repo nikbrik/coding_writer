@@ -84,6 +84,35 @@ func (f *fakeBackend) ToggleFavoriteModel(ctx context.Context, modelID string) (
 	f.config.FavoriteModels = append(f.config.FavoriteModels, modelID)
 	return f.config, nil
 }
+
+func TestRAGViewShowsEnhancedMetadata(t *testing.T) {
+	m := Model{ragContext: app.RAGContext{
+		Mode:             "semantic",
+		Strategy:         "structural",
+		Model:            "bge-m3",
+		OriginalQuery:    "где проверки",
+		SearchQuery:      "trusted verification evidence",
+		MinScore:         0.25,
+		TopKBefore:       12,
+		TopKAfter:        5,
+		CandidatesBefore: 12,
+		KeptAfterFilter:  7,
+		Reranker:         "llm",
+		RerankerModel:    "google/gemini-3.1-flash-lite",
+		Chunks: []app.RAGChunk{{
+			ChunkID: "chunk_1",
+			Path:    "README.md",
+			Section: "Verification",
+			Score:   0.91,
+		}},
+	}}
+	view := m.ragView(100)
+	for _, want := range []string{"RAG Context", "trusted verification evidence", "filter: before=12 kept=7 after=5 min=0.25", "reranker: llm google/gemini-3.1-flash-lite"} {
+		if !strings.Contains(view, want) {
+			t.Fatalf("rag view missing %q:\n%s", want, view)
+		}
+	}
+}
 func (f *fakeBackend) SelectSession(ctx context.Context, sessionID, currentSessionID string) (SlashResponse, error) {
 	return SlashResponse{ActiveSessionID: sessionID, Output: "resumed chat: " + sessionID}, nil
 }
@@ -1062,6 +1091,27 @@ func TestTUIMouseEnabledDefaultsOnWithExplicitOptOut(t *testing.T) {
 		t.Setenv("CODINGWRITER_TUI_MOUSE", value)
 		if !tuiMouseEnabled() {
 			t.Fatalf("mouse wheel support should be enabled for %q", value)
+		}
+	}
+}
+
+func TestTUIAltScreenEnabledDefaultsOnWithExplicitOptOut(t *testing.T) {
+	t.Setenv("CODINGWRITER_TUI_ALT_SCREEN", "")
+	if !tuiAltScreenEnabled() {
+		t.Fatal("alternate screen should be enabled by default")
+	}
+
+	for _, value := range []string{"0", "false", "no", "off"} {
+		t.Setenv("CODINGWRITER_TUI_ALT_SCREEN", value)
+		if tuiAltScreenEnabled() {
+			t.Fatalf("alternate screen should be disabled for %q", value)
+		}
+	}
+
+	for _, value := range []string{"1", "true", "yes", "on", "unexpected"} {
+		t.Setenv("CODINGWRITER_TUI_ALT_SCREEN", value)
+		if !tuiAltScreenEnabled() {
+			t.Fatalf("alternate screen should be enabled for %q", value)
 		}
 	}
 }

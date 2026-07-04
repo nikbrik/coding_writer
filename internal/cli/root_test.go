@@ -508,7 +508,7 @@ func TestRAGSearchFallsBackToLexicalWhenModelMissing(t *testing.T) {
 		}
 	}
 
-	out, err := ragSearchText(context.Background(), rt, "trusted verification")
+	out, err := ragSearchText(context.Background(), rt, "trusted verification", "enhanced")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -528,7 +528,7 @@ func TestRAGSearchMissingIndexShowsNextAction(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	out, err := ragSearchText(context.Background(), rt, "trusted verification")
+	out, err := ragSearchText(context.Background(), rt, "trusted verification", "enhanced")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -536,6 +536,151 @@ func TestRAGSearchMissingIndexShowsNextAction(t *testing.T) {
 		if !strings.Contains(out, want) {
 			t.Fatalf("missing-index search output missing %q:\n%s", want, out)
 		}
+	}
+}
+
+func TestRAGSearchRawCompareAndSettings(t *testing.T) {
+	storageDir := t.TempDir()
+	workspace := t.TempDir()
+	t.Chdir(workspace)
+	if err := os.WriteFile(filepath.Join(workspace, "notes.md"), []byte("# Trusted verification\n\ntrusted verification uses local evidence.\n\n## RAG\n\nretrieval context uses chunks."), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	rt, err := newRuntime(context.Background(), &globalOptions{StorageDir: storageDir, Model: "fake/model"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rt.Config.ActiveModel = "fake/model"
+	rt.Provider = providers.NewFakeProvider()
+	if _, err := rag.BuildIndex(context.Background(), rag.IndexOptions{WorkspaceRoot: workspace, StorageRoot: filepath.Join(workspace, ".codingwriter")}, fakeRAGEmbedder{model: rag.DefaultModel}); err != nil {
+		t.Fatal(err)
+	}
+	rt.Config.RAG.Model = rag.DefaultModel
+	oldRunner := ragRunner
+	ragRunner = &fakeCommandRunner{paths: map[string]bool{"ollama": true}}
+	t.Cleanup(func() { ragRunner = oldRunner })
+	oldEmbedder := newRAGEmbedder
+	newRAGEmbedder = func(model string) rag.Embedder { return fakeRAGEmbedder{model: model} }
+	t.Cleanup(func() { newRAGEmbedder = oldEmbedder })
+
+	raw, err := handleRAGSlashResult(context.Background(), rt, []string{"/rag", "search", "--raw", "trusted", "verification"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"RAG search", "profile: raw"} {
+		if !strings.Contains(raw.Output, want) {
+			t.Fatalf("raw search missing %q:\n%s", want, raw.Output)
+		}
+	}
+
+	compare, err := handleRAGSlashResult(context.Background(), rt, []string{"/rag", "search", "--compare", "trusted", "verification"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"RAG comparison", "RAW", "ENHANCED", "rewritten_query:", "reranker:"} {
+		if !strings.Contains(compare.Output, want) {
+			t.Fatalf("compare output missing %q:\n%s", want, compare.Output)
+		}
+	}
+
+	settings, err := handleRAGSlashResult(context.Background(), rt, []string{"/rag", "settings"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"RAG settings", "rewrite: on", "rerank: on", "top_k_before:"} {
+		if !strings.Contains(settings.Output, want) {
+			t.Fatalf("settings output missing %q:\n%s", want, settings.Output)
+		}
+	}
+
+	changed, err := handleRAGSlashResult(context.Background(), rt, []string{"/rag", "settings", "min-score", "0.10"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(changed.Output, "min_score: 0.10") {
+		t.Fatalf("settings change did not persist:\n%s", changed.Output)
+	}
+	if rt.Config.ActiveModel != "fake/model" {
+		t.Fatalf("/rag settings should preserve active model, got %q", rt.Config.ActiveModel)
+	}
+	rejected, err := handleRAGSlashResult(context.Background(), rt, []string{"/rag", "settings", "top-k-after", "999"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(rejected.Output, "RAG settings unchanged") {
+		t.Fatalf("invalid setting should be rejected:\n%s", rejected.Output)
+	}
+}
+
+func TestRetrieveRAGForChatUsesEnhancedMetadata(t *testing.T) {
+	storageDir := t.TempDir()
+	workspace := t.TempDir()
+	t.Chdir(workspace)
+	if err := os.WriteFile(filepath.Join(workspace, "notes.md"), []byte("# Trusted verification\n\ntrusted verification uses local evidence."), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	rt, err := newRuntime(context.Background(), &globalOptions{StorageDir: storageDir, Model: "fake/model"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rt.Config.RAG.Enabled = true
+	rt.Config.RAG.Model = rag.DefaultModel
+	rt.Config.ActiveModel = "fake/model"
+	rt.Provider = providers.NewFakeProvider()
+	if _, err := rag.BuildIndex(context.Background(), rag.IndexOptions{WorkspaceRoot: workspace, StorageRoot: filepath.Join(workspace, ".codingwriter")}, fakeRAGEmbedder{model: rag.DefaultModel}); err != nil {
+		t.Fatal(err)
+	}
+	oldRunner := ragRunner
+	ragRunner = &fakeCommandRunner{paths: map[string]bool{"ollama": true}}
+	t.Cleanup(func() { ragRunner = oldRunner })
+	oldEmbedder := newRAGEmbedder
+	newRAGEmbedder = func(model string) rag.Embedder { return fakeRAGEmbedder{model: model} }
+	t.Cleanup(func() { newRAGEmbedder = oldEmbedder })
+
+	ctx, warnings := retrieveRAGForChat(context.Background(), rt, "где проверки", false)
+	if ctx.SearchQuery == "" || ctx.TopKBefore == 0 || ctx.Reranker == "" {
+		t.Fatalf("expected enhanced RAG metadata: ctx=%+v warnings=%v", ctx, warnings)
+	}
+}
+
+func TestFlexibleFloatAcceptsNumberOrString(t *testing.T) {
+	var fromNumber flexibleFloat
+	if err := json.Unmarshal([]byte(`0.87`), &fromNumber); err != nil {
+		t.Fatal(err)
+	}
+	if fromNumber.Value != 0.87 {
+		t.Fatalf("number relevance parsed as %v", fromNumber.Value)
+	}
+	var fromString flexibleFloat
+	if err := json.Unmarshal([]byte(`"0.91"`), &fromString); err != nil {
+		t.Fatal(err)
+	}
+	if fromString.Value != 0.91 {
+		t.Fatalf("string relevance parsed as %v", fromString.Value)
+	}
+	var fromLabel flexibleFloat
+	if err := json.Unmarshal([]byte(`"high"`), &fromLabel); err != nil {
+		t.Fatal(err)
+	}
+	if fromLabel.Value != 0 {
+		t.Fatalf("label relevance should not override score, got %v", fromLabel.Value)
+	}
+}
+
+func TestFlexibleBoolAcceptsBooleanOrString(t *testing.T) {
+	var fromBool flexibleBool
+	if err := json.Unmarshal([]byte(`true`), &fromBool); err != nil {
+		t.Fatal(err)
+	}
+	if !fromBool.Value {
+		t.Fatal("boolean preserved_intent parsed as false")
+	}
+	var fromString flexibleBool
+	if err := json.Unmarshal([]byte(`"true"`), &fromString); err != nil {
+		t.Fatal(err)
+	}
+	if !fromString.Value {
+		t.Fatal("string preserved_intent parsed as false")
 	}
 }
 
