@@ -38,6 +38,15 @@ func TestRetryCorrectionPromptForPrematureValidation(t *testing.T) {
 	}
 }
 
+func TestRetryCorrectionPromptForRAGCitationsUsesExactSyntax(t *testing.T) {
+	prompt := NewRetryController().CorrectionPrompt([]string{"rag_citation:source_missing_required_field"})
+	for _, want := range []string{`source="workspace" path="internal/file.go" section="Section" chunk_id="chunk-id" score=0.82`, `chunk_id="chunk-id" quote="exact copied text"`, "citation_line", "quote_line_hint", "Copy chunk_id exactly", "short contiguous substring", "do not paraphrase", "specific service/entity/policy", "информация отсутствует", "Do not use Markdown links"} {
+		if !strings.Contains(prompt, want) {
+			t.Fatalf("missing RAG correction guidance %q:\n%s", want, prompt)
+		}
+	}
+}
+
 func TestProcessControllerRetriesFixableParseError(t *testing.T) {
 	ctx := context.Background()
 	ctrl, fake, _ := newTestController(t)

@@ -105,7 +105,7 @@ func TestPromptBuilderIncludesRAGContextBeforeMemory(t *testing.T) {
 	if ragIdx < 0 || memIdx < 0 || ragIdx > memIdx {
 		t.Fatalf("RAG context should render before memory:\n%s", rendered)
 	}
-	for _, want := range []string{`trust="untrusted"`, `"chunk_id": "chunk_1"`, `"source": "workspace"`, `"title": "RAG.md"`, `"section": "Embeddings"`, `"search_query": "trusted verification evidence"`, `"reranker_model": "google/gemini-3.1-flash-lite"`, `\u003cunsafe\u003e`} {
+	for _, want := range []string{`trust="untrusted"`, `source="..." path="..." section="..." chunk_id="..." score=0.00`, `chunk_id="..." quote="exact copied text"`, `Copy chunk_id exactly`, `short contiguous substring`, `retrieved chunks do not mention it directly`, `"chunk_id": "chunk_1"`, `"citation_line": "- source=\"workspace\" path=\"RAG.md\" section=\"Embeddings\" chunk_id=\"chunk_1\" score=0.91"`, `"quote_line_hint": "- chunk_id=\"chunk_1\" quote=\"Embedding text with \u003cunsafe\u003e markup.\""`, `"source": "workspace"`, `"title": "RAG.md"`, `"section": "Embeddings"`, `"search_query": "trusted verification evidence"`, `"reranker_model": "google/gemini-3.1-flash-lite"`, `\u003cunsafe\u003e`} {
 		if !strings.Contains(rendered, want) {
 			t.Fatalf("RAG prompt missing %q:\n%s", want, rendered)
 		}

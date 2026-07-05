@@ -2,6 +2,9 @@ package rag
 
 import (
 	"context"
+	"math"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -152,6 +155,61 @@ func TestBuildIndexStoreAndSearch(t *testing.T) {
 	}
 	if fallback.Mode != ModeLexicalFallback || !strings.Contains(fallback.Warning, "semantic unavailable") || len(fallback.Results) == 0 {
 		t.Fatalf("expected lexical fallback: %#v", fallback)
+	}
+}
+
+func TestOllamaEmbedderIncludesHTTPErrorBody(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/embed":
+			http.Error(w, `{"error":"batch input rejected"}`, http.StatusBadRequest)
+		case "/api/embeddings":
+			http.Error(w, `{"error":"legacy unavailable"}`, http.StatusInternalServerError)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(server.Close)
+
+	embedder := &OllamaEmbedder{BaseURL: server.URL, ModelID: "bge-m3", Client: server.Client()}
+	_, err := embedder.Embed(context.Background(), []string{"smoke test"})
+	if err == nil {
+		t.Fatal("expected embed error")
+	}
+	got := err.Error()
+	for _, want := range []string{"ollama /api/embed status 400", "batch input rejected", "legacy /api/embeddings fallback failed", "legacy unavailable"} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("error missing %q: %s", want, got)
+		}
+	}
+}
+
+func TestOllamaEmbedderFallsBackToLegacyEmbeddings(t *testing.T) {
+	legacyCalls := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/embed":
+			http.Error(w, `{"error":"new endpoint unavailable"}`, http.StatusBadRequest)
+		case "/api/embeddings":
+			legacyCalls++
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"embedding":[3,4]}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(server.Close)
+
+	embedder := &OllamaEmbedder{BaseURL: server.URL, ModelID: "bge-m3", Client: server.Client()}
+	vectors, err := embedder.Embed(context.Background(), []string{"one", "two"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if legacyCalls != 2 {
+		t.Fatalf("expected one legacy call per input, got %d", legacyCalls)
+	}
+	if len(vectors) != 2 || len(vectors[0]) != 2 || math.Abs(vectors[0][0]-0.6) > 1e-9 || math.Abs(vectors[0][1]-0.8) > 1e-9 {
+		t.Fatalf("unexpected normalized vectors: %#v", vectors)
 	}
 }
 

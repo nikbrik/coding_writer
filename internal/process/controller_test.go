@@ -45,6 +45,15 @@ func auditDecisionCount(events []ProcessAuditEvent, decision string) int {
 	return n
 }
 
+func memoryContents(records []app.MemoryRecord) string {
+	var b strings.Builder
+	for _, record := range records {
+		b.WriteString(record.Content)
+		b.WriteByte('\n')
+	}
+	return b.String()
+}
+
 func newTestController(t *testing.T) (*ProcessController, *providers.FakeProvider, string) {
 	t.Helper()
 	dir := t.TempDir()
@@ -553,6 +562,152 @@ func TestProcessControllerSuccessfulExchangeCallsProvider(t *testing.T) {
 	}
 	if chatCalls(fake.Calls) != 1 {
 		t.Fatalf("expected one chat provider call, got %d", chatCalls(fake.Calls))
+	}
+}
+
+func TestProcessControllerRAGUnknownRequiredSkipsProvider(t *testing.T) {
+	ctx := context.Background()
+	ctrl, fake, _ := newTestController(t)
+
+	res, err := ctrl.RunExchange(ctx, ExchangeInput{
+		SessionID:  "rag_unknown",
+		Input:      "что написано про missing topic?",
+		ActionKind: ActionAnswerQuestion,
+		RAGContext: app.RAGContext{
+			Mode:            "semantic",
+			MinScore:        0.65,
+			UnknownRequired: true,
+			UnknownReason:   "no chunks above min_score",
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(res.Answer, "не знаю") {
+		t.Fatalf("expected unknown answer, got %q", res.Answer)
+	}
+	if chatCalls(fake.SnapshotCalls()) != 0 {
+		t.Fatalf("unknown_required must not call chat provider: %+v", fake.SnapshotCalls())
+	}
+	records, err := ctrl.Memory.List(ctx, app.LayerShort, "rag_unknown", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := memoryContents(records); !strings.Contains(got, "не знаю") {
+		t.Fatalf("safe unknown answer was not persisted: %+v", records)
+	}
+}
+
+func TestProcessControllerRAGGroundingPassAuditsAndPersists(t *testing.T) {
+	ctx := context.Background()
+	ctrl, fake, _ := newTestController(t)
+	ctrl.SemanticValidator = NewSemanticValidator(fake, "fake/model")
+	fake.ChatResponse = `## Ответ
+RAG must cite source metadata.
+
+## Источники
+- source="lecture" path="docs/rag.md" section="RAG" chunk_id="chunk-1" score=0.91
+
+## Цитаты
+- chunk_id="chunk-1" quote="RAG must cite source metadata"`
+	fake.ValidatorResponses = []string{
+		`{"verdict":"pass","findings":[]}`,
+		`{"verdict":"pass","findings":[]}`,
+	}
+
+	res, err := ctrl.RunExchange(ctx, ExchangeInput{
+		SessionID:          "rag_grounding_pass",
+		Input:              "как работает RAG?",
+		ActionKind:         ActionAnswerQuestion,
+		SkipSemanticIntent: true,
+		RAGContext: app.RAGContext{
+			Mode: "semantic",
+			Chunks: []app.RAGChunk{{
+				Source:  "lecture",
+				Path:    "docs/rag.md",
+				Section: "RAG",
+				ChunkID: "chunk-1",
+				Text:    "RAG must cite source metadata.",
+				Score:   0.91,
+			}},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(res.Answer, "## Источники") || !strings.Contains(res.Answer, "## Цитаты") {
+		t.Fatalf("expected grounded markdown answer, got %q", res.Answer)
+	}
+	events, err := ctrl.AuditStore.Latest(20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if auditDecisionCount(events, "rag_citations_pass") != 1 || auditDecisionCount(events, "rag_grounding_pass") != 1 {
+		t.Fatalf("missing RAG pass audit events: %+v", events)
+	}
+	records, err := ctrl.Memory.List(ctx, app.LayerShort, "rag_grounding_pass", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := memoryContents(records); !strings.Contains(got, "RAG must cite source metadata") {
+		t.Fatalf("accepted grounded answer was not persisted: %+v", records)
+	}
+}
+
+func TestProcessControllerRAGGroundingFailCloses(t *testing.T) {
+	ctx := context.Background()
+	ctrl, fake, _ := newTestController(t)
+	ctrl.RetryController.MaxRetries = 0
+	ctrl.SemanticValidator = NewSemanticValidator(fake, "fake/model")
+	fake.ChatResponse = `## Ответ
+RAG должен цитировать источники.
+
+## Источники
+- source="lecture" path="docs/rag.md" section="RAG" chunk_id="chunk-1" score=0.91
+
+## Цитаты
+- chunk_id="chunk-1" quote="RAG must cite source metadata"`
+	fake.ValidatorResponses = []string{`{"verdict":"fail","findings":[{"code":"unsupported_claim","problem":"answer is stronger than the quote","evidence":"должен"}]}`}
+
+	res, err := ctrl.RunExchange(ctx, ExchangeInput{
+		SessionID:          "rag_grounding_fail",
+		Input:              "как работает RAG?",
+		ActionKind:         ActionAnswerQuestion,
+		SkipSemanticIntent: true,
+		RAGContext: app.RAGContext{
+			Mode: "semantic",
+			Chunks: []app.RAGChunk{{
+				Source:  "lecture",
+				Path:    "docs/rag.md",
+				Section: "RAG",
+				ChunkID: "chunk-1",
+				Text:    "RAG must cite source metadata.",
+				Score:   0.91,
+			}},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(res.Answer, "не знаю") {
+		t.Fatalf("expected fail-closed unknown answer, got %q", res.Answer)
+	}
+	if !containsRAGError(res.Warnings, "rag_grounding:unsupported_claim") {
+		t.Fatalf("expected grounding warning, got %+v", res.Warnings)
+	}
+	if validatorCalls(fake.SnapshotCalls()) != 1 {
+		t.Fatalf("expected one grounding validator call, got %+v", fake.SnapshotCalls())
+	}
+	records, err := ctrl.Memory.List(ctx, app.LayerShort, "rag_grounding_fail", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	contents := memoryContents(records)
+	if !strings.Contains(contents, "Не могу подтвердить ответ") {
+		t.Fatalf("safe fail-closed fallback was not persisted: %+v", records)
+	}
+	if strings.Contains(contents, "RAG должен цитировать источники") {
+		t.Fatalf("raw rejected RAG answer was persisted: %+v", records)
 	}
 }
 

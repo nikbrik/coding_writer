@@ -674,6 +674,10 @@ func retrieveRAGForChat(ctx context.Context, rt *runtime, input string, renderOn
 	if len(out.Chunks) == 0 {
 		out.Mode = rag.ModeSkipped
 		out.Warning = firstNonEmpty(out.Warning, "RAG skipped: no matching chunks")
+		if retrieval.UnknownRequired {
+			out.UnknownRequired = true
+			out.UnknownReason = firstNonEmpty(out.UnknownReason, "no chunks above min_score")
+		}
 		warnings = append(warnings, out.Warning)
 	}
 	return out, warnings
@@ -3837,6 +3841,9 @@ func applyRAGMetadata(out *app.RAGContext, retrieval rag.RetrievalContext) {
 	out.RewriteMode = retrieval.Rewrite.Mode
 	out.RewriteWarning = retrieval.Rewrite.Warning
 	out.MinScore = retrieval.MinScore
+	out.BestScore = retrieval.BestScore
+	out.UnknownRequired = retrieval.UnknownRequired
+	out.UnknownReason = retrieval.UnknownReason
 	out.TopKBefore = retrieval.TopKBefore
 	out.TopKAfter = retrieval.TopKAfter
 	out.CandidatesBefore = retrieval.CandidatesBefore
@@ -4569,8 +4576,23 @@ func ragSearchText(ctx context.Context, rt *runtime, query, mode string) (string
 	}
 	for i, res := range result.Results {
 		lines = append(lines, fmt.Sprintf("%d. %s / %s / chunk %s / score %.2f", i+1, res.Chunk.Path, res.Chunk.Section, res.Chunk.ChunkID, res.Score))
+		if quote := ragQuotePreview(res.Chunk.Text); quote != "" {
+			lines = append(lines, "   quote: "+quote)
+		}
 	}
 	return strings.Join(lines, "\n"), nil
+}
+
+func ragQuotePreview(text string) string {
+	normalized := strings.Join(strings.Fields(text), " ")
+	if normalized == "" {
+		return ""
+	}
+	runes := []rune(normalized)
+	if len(runes) > 180 {
+		normalized = string(runes[:180]) + "..."
+	}
+	return strconv.Quote(normalized)
 }
 
 func enhancedRAGSearch(ctx context.Context, rt *runtime, store rag.Store, workspaceRoot, query string, embedder rag.Embedder, settings ragRetrievalSettings, renderOnly bool) rag.RetrievalContext {
@@ -4613,10 +4635,17 @@ func appendRAGRetrievalSummary(lines []string, result rag.RetrievalContext) []st
 		lines = append(lines,
 			fmt.Sprintf("top_k_before: %d", result.TopKBefore),
 			fmt.Sprintf("min_score: %.2f", result.MinScore),
+			fmt.Sprintf("best_score: %.2f", result.BestScore),
 			fmt.Sprintf("kept_after_filter: %d", result.KeptAfterFilter),
 			fmt.Sprintf("dropped_by_filter: %d", result.DroppedByFilter),
 			fmt.Sprintf("top_k_after: %d", result.TopKAfter),
 		)
+	}
+	if result.UnknownRequired {
+		lines = append(lines, "unknown_required: yes")
+	}
+	if result.UnknownReason != "" {
+		lines = append(lines, "unknown_reason: "+result.UnknownReason)
 	}
 	if result.Reranker != "" {
 		lines = append(lines, "reranker: "+strings.TrimSpace(result.Reranker+" "+result.RerankerModel))

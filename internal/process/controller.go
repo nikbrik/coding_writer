@@ -501,6 +501,27 @@ func (c *ProcessController) RunExchange(ctx context.Context, input ExchangeInput
 		return result, nil
 	}
 
+	if input.RAGContext.UnknownRequired && ragAnswerContractApplies(action, input.RAGContext) {
+		answer := groundedUnknownAnswer(input.RAGContext)
+		result.Answer = answer
+		result.Model = c.Model
+		result.Proposal = noSaveProposal(sessionID)
+		if input.RAGContext.UnknownReason != "" {
+			result.Warnings = append(result.Warnings, "RAG unknown_required: "+input.RAGContext.UnknownReason)
+		} else {
+			result.Warnings = append(result.Warnings, "RAG unknown_required")
+		}
+		unknownReason := strings.TrimSpace(input.RAGContext.UnknownReason)
+		if unknownReason == "" {
+			unknownReason = "unknown_required"
+		}
+		_ = c.saveAudit(sessionID, taskPtr, stage, action, "rag_unknown_required", nil, "", "", c.Model, auditReason(unknownReason))
+		if err := c.saveSafeAnswerExchange(ctx, sessionID, profile, taskPtr, pausedGeneric, originalInput, answer, result, stage, action); err != nil {
+			return result, err
+		}
+		return result, nil
+	}
+
 	if c.Provider == nil {
 		return nil, app.NewError(app.CategoryProvider, "missing_provider", "provider is required", nil)
 	}
@@ -552,9 +573,19 @@ func (c *ProcessController) RunExchange(ctx context.Context, input ExchangeInput
 		parsed, parseErr = Parse(stage, action, lastRaw)
 		if parseErr == nil {
 			normalizeParsedActionForOutput(stage, &parsed)
+			if ragAnswerContractApplies(action, input.RAGContext) {
+				repaired := RepairRAGAnswerCitations(parsed.Raw, input.RAGContext)
+				if repaired != parsed.Raw {
+					parsed.Raw = repaired
+					lastRaw = repaired
+				}
+			}
 			parsed.TrustedEvidence = append([]string(nil), trustedEvidence...)
 			if c.SemanticValidator != nil {
 				validatorErrors = RunStructuralValidators(parsed)
+				if len(validatorErrors) == 0 {
+					validatorErrors = append(validatorErrors, c.validateRAGAnswerGrounding(ctx, sessionID, taskPtr, input, parsed)...)
+				}
 				if len(validatorErrors) == 0 {
 					if auditErr := c.saveAudit(sessionID, taskPtr, stage, action, "semantic_output_call", nil, "", "", c.Model); auditErr != nil {
 						result.Warnings = append(result.Warnings, "process audit skipped: "+app.AsError(auditErr).Code)
@@ -580,6 +611,9 @@ func (c *ProcessController) RunExchange(ctx context.Context, input ExchangeInput
 				}
 			} else {
 				validatorErrors = RunValidators(parsed)
+				if len(validatorErrors) == 0 {
+					validatorErrors = append(validatorErrors, c.validateRAGAnswerGrounding(ctx, sessionID, taskPtr, input, parsed)...)
+				}
 			}
 			if len(validatorErrors) == 0 || !shouldRetryValidatorErrors(validatorErrors) || attempt >= maxRetries {
 				break
@@ -611,6 +645,23 @@ func (c *ProcessController) RunExchange(ctx context.Context, input ExchangeInput
 	}
 
 	if len(validatorErrors) > 0 {
+		if ragAnswerContractApplies(action, input.RAGContext) {
+			if auditErr := c.saveAudit(sessionID, taskPtr, stage, action, "rag_grounding_failed", validatorErrors, "", "", result.Model); auditErr != nil {
+				result.Warnings = append(result.Warnings, "process audit skipped: "+app.AsError(auditErr).Code)
+			}
+			answer := groundedFailureAnswer()
+			result.Answer = answer
+			result.Messages = messages
+			result.RenderedPrompt = renderMessages(messages)
+			result.Warnings = append(result.Warnings, validatorErrors...)
+			if result.Model == "" {
+				result.Model = c.Model
+			}
+			if err := c.saveSafeAnswerExchange(ctx, sessionID, profile, taskPtr, pausedGeneric, originalInput, answer, result, stage, action); err != nil {
+				return result, err
+			}
+			return result, nil
+		}
 		if auditErr := c.saveAudit(sessionID, taskPtr, stage, action, "rejected", validatorErrors, "", "", result.Model); auditErr != nil {
 			result.Warnings = append(result.Warnings, "process audit skipped: "+app.AsError(auditErr).Code)
 		}
@@ -763,6 +814,34 @@ func (c *ProcessController) RunExchange(ctx context.Context, input ExchangeInput
 	result.Proposal = &proposal
 
 	return result, nil
+}
+
+func (c *ProcessController) saveSafeAnswerExchange(ctx context.Context, sessionID string, profile app.UserProfile, task *app.TaskState, pausedGeneric bool, userInput, answer string, result *ExchangeResult, stage app.TaskStage, action ActionKind) error {
+	if c == nil || c.Memory == nil {
+		return app.NewError(app.CategoryInternal, "missing_memory_manager", "memory manager is required", nil)
+	}
+	memoryTaskID := taskID(task)
+	if pausedGeneric {
+		memoryTaskID = ""
+	}
+	if _, _, err := c.Memory.SaveShortExchange(ctx, sessionID, profile.ID, memoryTaskID, userInput, answer); err != nil {
+		if auditErr := c.saveAudit(sessionID, task, stage, action, "persistence_failed", nil, "", "", result.Model, auditError(err)); auditErr != nil && result != nil {
+			result.Warnings = append(result.Warnings, "process audit skipped: "+app.AsError(auditErr).Code)
+		}
+		return err
+	}
+	if auditErr := c.saveAudit(sessionID, task, stage, action, "accepted", nil, "", "", result.Model); auditErr != nil && result != nil {
+		result.Warnings = append(result.Warnings, "process audit skipped: "+app.AsError(auditErr).Code)
+	}
+	if task != nil && task.Status == app.TaskStatusActive && task.Stage != app.StageDone {
+		if _, err := c.Tasks.SetLastSessionID(sessionID); err != nil {
+			return err
+		}
+	}
+	if result != nil && result.Proposal == nil {
+		result.Proposal = noSaveProposal(sessionID)
+	}
+	return nil
 }
 
 func shouldSkipBrokenSemanticValidator(err error, parsed ParsedResponse) bool {
@@ -1777,6 +1856,9 @@ func rejectedOutputPrompt(raw string) string {
 func shouldRetryValidatorErrors(errs []string) bool {
 	for _, err := range errs {
 		lower := strings.ToLower(err)
+		if strings.Contains(lower, "rag_citation:") || strings.Contains(lower, "rag_grounding:") {
+			return true
+		}
 		if strings.Contains(lower, "missing required") || strings.Contains(lower, "unknown") || strings.Contains(lower, "schema") {
 			return true
 		}

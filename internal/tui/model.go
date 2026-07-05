@@ -1447,6 +1447,16 @@ func (m Model) ragView(width int) string {
 	if m.ragContext.TopKBefore > 0 {
 		lines = append(lines, fmt.Sprintf("filter: before=%d kept=%d after=%d min=%.2f", m.ragContext.CandidatesBefore, m.ragContext.KeptAfterFilter, m.ragContext.TopKAfter, m.ragContext.MinScore))
 	}
+	if m.ragContext.BestScore > 0 || m.ragContext.UnknownRequired {
+		unknownRequired := "no"
+		if m.ragContext.UnknownRequired {
+			unknownRequired = "yes"
+		}
+		lines = append(lines, fmt.Sprintf("grounding: best=%.2f unknown_required=%s", m.ragContext.BestScore, unknownRequired))
+	}
+	if m.ragContext.UnknownReason != "" {
+		lines = append(lines, "unknown_reason: "+safe(m.ragContext.UnknownReason))
+	}
 	if m.ragContext.Reranker != "" {
 		lines = append(lines, "reranker: "+safe(strings.TrimSpace(m.ragContext.Reranker+" "+m.ragContext.RerankerModel)))
 	}
@@ -1733,6 +1743,7 @@ func (m *Model) applyResponse(resp ChatResponse) {
 	m.warnings = append(m.warnings, resp.Warnings...)
 	m.appliedArtifacts = appendUnique(m.appliedArtifacts, resp.AppliedArtifacts...)
 	m.appendResponseMCPEvents(resp.AuditEvents)
+	m.appendResponseRAGEvents(resp.AuditEvents)
 	m.appendResponseAuditSummary(resp.AuditEvents)
 	if resp.Transition != nil {
 		m.appendEvent("transition", resp.Transition.To, "transition", fmt.Sprintf("%s -> %s: %s", resp.Transition.From, resp.Transition.To, resp.Transition.Reason), "info")
@@ -1794,12 +1805,46 @@ func (m *Model) appendResponseMCPEvents(events []process.ProcessAuditEvent) {
 	}
 }
 
+func (m *Model) appendResponseRAGEvents(events []process.ProcessAuditEvent) {
+	for _, event := range events {
+		title, ok := ragAuditTitle(event.Decision)
+		if !ok {
+			continue
+		}
+		summary := firstNonEmpty(event.Reason, strings.Join(event.ValidatorErrors, "; "), string(event.ActionKind))
+		m.events = append(m.events, timelineEvent{
+			At:       event.CreatedAt,
+			Kind:     "rag",
+			Stage:    event.Stage,
+			Decision: event.Decision,
+			Title:    title,
+			Summary:  summary,
+			Severity: auditSeverity(event),
+		})
+	}
+}
+
 func mcpAuditTitle(decision string) (string, bool) {
 	switch decision {
 	case "mcp_tool_call":
 		return "MCP tool call", true
 	case "mcp_tool_result":
 		return "MCP tool result", true
+	default:
+		return "", false
+	}
+}
+
+func ragAuditTitle(decision string) (string, bool) {
+	switch decision {
+	case "rag_citations_pass":
+		return "rag citations", true
+	case "rag_grounding_pass":
+		return "rag grounding", true
+	case "rag_unknown_required":
+		return "rag answer", true
+	case "rag_grounding_failed":
+		return "rag grounding", true
 	default:
 		return "", false
 	}

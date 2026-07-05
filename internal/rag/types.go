@@ -185,6 +185,9 @@ type RetrievalContext struct {
 	Model            string          `json:"model,omitempty"`
 	Warning          string          `json:"warning,omitempty"`
 	DurationMS       int64           `json:"duration_ms,omitempty"`
+	BestScore        float64         `json:"best_score,omitempty"`
+	UnknownRequired  bool            `json:"unknown_required,omitempty"`
+	UnknownReason    string          `json:"unknown_reason,omitempty"`
 	OriginalQuery    string          `json:"original_query,omitempty"`
 	SearchQuery      string          `json:"search_query,omitempty"`
 	Rewrite          RewriteMetadata `json:"rewrite,omitempty"`

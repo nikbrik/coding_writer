@@ -443,6 +443,36 @@ func TestExchangeShowsMCPToolEvents(t *testing.T) {
 	}
 }
 
+func TestExchangeShowsRAGAuditEvents(t *testing.T) {
+	fake := &fakeBackend{
+		responses: []ChatResponse{{
+			OK:     true,
+			Answer: "## Ответ\nok",
+			RAGContext: app.RAGContext{
+				Mode: "semantic",
+			},
+			AuditEvents: []process.ProcessAuditEvent{
+				{Stage: "", ActionKind: process.ActionAnswerQuestion, Decision: "rag_citations_pass", Reason: "sources=1 quotes=1"},
+				{Stage: "", ActionKind: process.ActionAnswerQuestion, Decision: "rag_grounding_pass", Reason: "llm pass"},
+				{Stage: "", ActionKind: process.ActionAnswerQuestion, Decision: "accepted"},
+			},
+		}},
+	}
+	m := NewModel(context.Background(), fake)
+	m.input.SetValue("ask rag")
+	next, cmd := m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	m = next.(Model)
+	next, _ = m.Update(exchangeFinishedFromCmd(t, cmd))
+	m = next.(Model)
+
+	view := m.View()
+	for _, want := range []string{"rag citations", "sources=1 quotes=1", "rag grounding", "llm pass"} {
+		if !strings.Contains(view, want) {
+			t.Fatalf("timeline missing %q:\n%s", want, view)
+		}
+	}
+}
+
 func TestSummarizeAnswerHidesStructuredControlFields(t *testing.T) {
 	answerBytes, err := json.Marshal(map[string]any{
 		"stage":        "execution",

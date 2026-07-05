@@ -216,6 +216,10 @@ func (s Store) SearchWithOptions(ctx context.Context, opts SearchOptions) (Retri
 		results = append(results, SearchResult{Chunk: ch, Score: Cosine(queryVecs[0], emb.Vector)})
 	}
 	sort.Slice(results, func(i, j int) bool { return results[i].Score > results[j].Score })
+	bestScore := 0.0
+	if len(results) > 0 {
+		bestScore = results[0].Score
+	}
 	if opts.Raw {
 		if len(results) > opts.TopKAfter {
 			results = results[:opts.TopKAfter]
@@ -229,6 +233,7 @@ func (s Store) SearchWithOptions(ctx context.Context, opts SearchOptions) (Retri
 			SearchQuery:      opts.SearchQuery,
 			Raw:              true,
 			TopKAfter:        opts.TopKAfter,
+			BestScore:        bestScore,
 			CandidatesBefore: len(results),
 			Results:          results,
 		}, nil
@@ -254,6 +259,7 @@ func (s Store) SearchWithOptions(ctx context.Context, opts SearchOptions) (Retri
 		SearchQuery:      opts.SearchQuery,
 		Rewrite:          opts.Rewrite,
 		MinScore:         opts.MinScore,
+		BestScore:        bestScore,
 		TopKBefore:       opts.TopKBefore,
 		TopKAfter:        opts.TopKAfter,
 		CandidatesBefore: candidatesBefore,
@@ -266,6 +272,8 @@ func (s Store) SearchWithOptions(ctx context.Context, opts SearchOptions) (Retri
 	if candidateTotal == 0 || len(filtered) == 0 {
 		out.Mode = ModeSkipped
 		out.Warning = "RAG skipped: no chunks above min_score"
+		out.UnknownRequired = true
+		out.UnknownReason = "no chunks above min_score"
 		return out, nil
 	}
 	reranked := filtered
@@ -419,7 +427,11 @@ func lexical(query string, chunks []Chunk, strategy, warning string, topK int, s
 	if len(results) > topK {
 		results = results[:topK]
 	}
-	return RetrievalContext{Mode: ModeLexicalFallback, Strategy: strategy, Warning: warning, DurationMS: nowMillis() - start, Results: results}
+	bestScore := 0.0
+	if len(results) > 0 {
+		bestScore = results[0].Score
+	}
+	return RetrievalContext{Mode: ModeLexicalFallback, Strategy: strategy, Warning: warning, DurationMS: nowMillis() - start, BestScore: bestScore, Results: results}
 }
 
 func itoa(n int) string {

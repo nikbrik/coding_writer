@@ -6,10 +6,12 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math"
 	"net/http"
+	"strings"
 	"time"
 )
 
@@ -62,6 +64,20 @@ type OllamaEmbedder struct {
 	Client  *http.Client
 }
 
+type ollamaHTTPError struct {
+	Endpoint   string
+	StatusCode int
+	Body       string
+}
+
+func (e ollamaHTTPError) Error() string {
+	detail := strings.TrimSpace(e.Body)
+	if detail == "" {
+		return fmt.Sprintf("ollama %s status %d", e.Endpoint, e.StatusCode)
+	}
+	return fmt.Sprintf("ollama %s status %d: %s", e.Endpoint, e.StatusCode, detail)
+}
+
 func (e *OllamaEmbedder) Model() string {
 	if e.ModelID == "" {
 		return DefaultModel
@@ -80,6 +96,22 @@ func (e *OllamaEmbedder) Embed(ctx context.Context, texts []string) ([][]float64
 	if client == nil {
 		client = &http.Client{Timeout: 30 * time.Second}
 	}
+	vectors, err := e.embedBatch(ctx, base, client, texts)
+	if err == nil {
+		return vectors, nil
+	}
+	var httpErr ollamaHTTPError
+	if len(texts) > 0 && errors.As(err, &httpErr) && (httpErr.StatusCode == http.StatusBadRequest || httpErr.StatusCode == http.StatusNotFound) {
+		legacyVectors, legacyErr := e.embedLegacy(ctx, base, client, texts)
+		if legacyErr == nil {
+			return legacyVectors, nil
+		}
+		return nil, fmt.Errorf("%w; legacy /api/embeddings fallback failed: %v", err, legacyErr)
+	}
+	return nil, err
+}
+
+func (e *OllamaEmbedder) embedBatch(ctx context.Context, base string, client *http.Client, texts []string) ([][]float64, error) {
 	body := map[string]any{"model": e.Model(), "input": texts}
 	var buf bytes.Buffer
 	if err := json.NewEncoder(&buf).Encode(body); err != nil {
@@ -96,8 +128,7 @@ func (e *OllamaEmbedder) Embed(ctx context.Context, texts []string) ([][]float64
 	}
 	defer res.Body.Close()
 	if res.StatusCode >= 400 {
-		_, _ = io.Copy(io.Discard, res.Body)
-		return nil, fmt.Errorf("ollama embed status %d", res.StatusCode)
+		return nil, ollamaHTTPError{Endpoint: "/api/embed", StatusCode: res.StatusCode, Body: readOllamaErrorBody(res.Body)}
 	}
 	var parsed struct {
 		Embeddings [][]float64 `json:"embeddings"`
@@ -117,6 +148,54 @@ func (e *OllamaEmbedder) Embed(ctx context.Context, texts []string) ([][]float64
 		vectors[i] = Normalize(vectors[i])
 	}
 	return vectors, nil
+}
+
+func (e *OllamaEmbedder) embedLegacy(ctx context.Context, base string, client *http.Client, texts []string) ([][]float64, error) {
+	out := make([][]float64, 0, len(texts))
+	for _, text := range texts {
+		vec, err := e.embedLegacyOne(ctx, base, client, text)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, Normalize(vec))
+	}
+	return out, nil
+}
+
+func (e *OllamaEmbedder) embedLegacyOne(ctx context.Context, base string, client *http.Client, text string) ([]float64, error) {
+	body := map[string]any{"model": e.Model(), "prompt": text}
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(body); err != nil {
+		return nil, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, base+"/api/embeddings", &buf)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	res, err := client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer res.Body.Close()
+	if res.StatusCode >= 400 {
+		return nil, ollamaHTTPError{Endpoint: "/api/embeddings", StatusCode: res.StatusCode, Body: readOllamaErrorBody(res.Body)}
+	}
+	var parsed struct {
+		Embedding []float64 `json:"embedding"`
+	}
+	if err := json.NewDecoder(io.LimitReader(res.Body, 50*1024*1024)).Decode(&parsed); err != nil {
+		return nil, err
+	}
+	if len(parsed.Embedding) == 0 {
+		return nil, fmt.Errorf("ollama /api/embeddings returned empty embedding")
+	}
+	return parsed.Embedding, nil
+}
+
+func readOllamaErrorBody(body io.Reader) string {
+	data, _ := io.ReadAll(io.LimitReader(body, 4096))
+	return strings.TrimSpace(string(data))
 }
 
 func Normalize(vec []float64) []float64 {

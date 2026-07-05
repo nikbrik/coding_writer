@@ -18,6 +18,15 @@ func TestSemanticValidationPromptAllowsReadOnlyProcedures(t *testing.T) {
 	}
 }
 
+func TestRAGGroundingPromptRequiresUnknownForUnmentionedSpecificEntity(t *testing.T) {
+	prompt := ragGroundingSystemPrompt()
+	for _, needle := range []string{"specific service", `exact phrase "не знаю"`, "generic related chunks", "specific unmentioned entity"} {
+		if !strings.Contains(prompt, needle) {
+			t.Fatalf("RAG grounding prompt missing weak-context guidance %q:\n%s", needle, prompt)
+		}
+	}
+}
+
 func TestSemanticValidatorSuppressesTaskScopeViolationWithoutActiveTask(t *testing.T) {
 	fake := providers.NewFakeProvider()
 	fake.ValidatorResponses = []string{`{"verdict":"fail","findings":[{"code":"task_scope_violation","problem":"outside the current ContainsDuplicate task"}]}`}
