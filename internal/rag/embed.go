@@ -21,6 +21,8 @@ type Embedder interface {
 	Provider() string
 }
 
+const ollamaEmbeddingMaxRunes = 1000
+
 type FakeEmbedder struct {
 	ModelID string
 	Dim     int
@@ -96,19 +98,45 @@ func (e *OllamaEmbedder) Embed(ctx context.Context, texts []string) ([][]float64
 	if client == nil {
 		client = &http.Client{Timeout: 30 * time.Second}
 	}
-	vectors, err := e.embedBatch(ctx, base, client, texts)
+	safeTexts := truncateEmbeddingTexts(texts, ollamaEmbeddingMaxRunes)
+	vectors, err := e.embedBatch(ctx, base, client, safeTexts)
 	if err == nil {
 		return vectors, nil
 	}
 	var httpErr ollamaHTTPError
-	if len(texts) > 0 && errors.As(err, &httpErr) && (httpErr.StatusCode == http.StatusBadRequest || httpErr.StatusCode == http.StatusNotFound) {
-		legacyVectors, legacyErr := e.embedLegacy(ctx, base, client, texts)
+	if len(safeTexts) > 0 && errors.As(err, &httpErr) && (httpErr.StatusCode == http.StatusBadRequest || httpErr.StatusCode == http.StatusNotFound) {
+		legacyVectors, legacyErr := e.embedLegacy(ctx, base, client, safeTexts)
 		if legacyErr == nil {
 			return legacyVectors, nil
 		}
 		return nil, fmt.Errorf("%w; legacy /api/embeddings fallback failed: %v", err, legacyErr)
 	}
 	return nil, err
+}
+
+func truncateEmbeddingTexts(texts []string, maxRunes int) []string {
+	if maxRunes <= 0 {
+		return append([]string(nil), texts...)
+	}
+	out := make([]string, len(texts))
+	for i, text := range texts {
+		if len([]rune(text)) <= maxRunes {
+			out[i] = text
+			continue
+		}
+		var b strings.Builder
+		b.Grow(maxRunes)
+		count := 0
+		for _, r := range text {
+			if count >= maxRunes {
+				break
+			}
+			b.WriteRune(r)
+			count++
+		}
+		out[i] = b.String()
+	}
+	return out
 }
 
 func (e *OllamaEmbedder) embedBatch(ctx context.Context, base string, client *http.Client, texts []string) ([][]float64, error) {

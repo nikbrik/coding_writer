@@ -33,6 +33,12 @@ type TaskSummary struct {
 	Archived  bool
 }
 
+const (
+	taskMemoryMaxItems     = 12
+	taskMemoryMaxGoalChars = 300
+	taskMemoryMaxItemChars = 240
+)
+
 func NewManager(storageDir string) *Manager { return &Manager{StorageDir: storageDir} }
 
 func (m *Manager) currentPath() (string, error) {
@@ -79,6 +85,7 @@ func (m *Manager) Start(title string) (app.TaskState, error) {
 		CompletedSteps:     []string{},
 		Decisions:          []string{},
 		OpenQuestions:      []string{},
+		TaskMemory:         &app.TaskMemoryState{Goal: strings.TrimSpace(title), UpdatedAt: &now},
 		UpdatedAt:          now,
 	}
 	return state, m.saveBoth(state)
@@ -589,6 +596,97 @@ func (m *Manager) SetLastSessionID(sessionID string) (app.TaskState, error) {
 	state.LastSessionID = strings.TrimSpace(sessionID)
 	state.UpdatedAt = time.Now().UTC()
 	return state, m.saveBothIfUnchanged(state, &snapshot)
+}
+
+func (m *Manager) MergeTaskMemory(patch app.TaskMemoryState) (app.TaskState, error) {
+	normalized, changed, err := normalizeTaskMemoryPatch(patch)
+	if err != nil {
+		return app.TaskState{}, err
+	}
+	if !changed {
+		return m.Current()
+	}
+	return m.mutateActive(func(state *app.TaskState) error {
+		if state.TaskMemory == nil {
+			state.TaskMemory = &app.TaskMemoryState{}
+		}
+		if normalized.Goal != "" {
+			state.TaskMemory.Goal = normalized.Goal
+		}
+		state.TaskMemory.Clarifications = appendUniqueTaskMemory(state.TaskMemory.Clarifications, normalized.Clarifications)
+		state.TaskMemory.Constraints = appendUniqueTaskMemory(state.TaskMemory.Constraints, normalized.Constraints)
+		state.TaskMemory.Terms = appendUniqueTaskMemory(state.TaskMemory.Terms, normalized.Terms)
+		now := time.Now().UTC()
+		state.TaskMemory.UpdatedAt = &now
+		return nil
+	})
+}
+
+func normalizeTaskMemoryPatch(patch app.TaskMemoryState) (app.TaskMemoryState, bool, error) {
+	out := app.TaskMemoryState{
+		Goal:           truncateTaskMemoryText(strings.TrimSpace(patch.Goal), taskMemoryMaxGoalChars),
+		Clarifications: normalizeTaskMemoryItems(patch.Clarifications),
+		Constraints:    normalizeTaskMemoryItems(patch.Constraints),
+		Terms:          normalizeTaskMemoryItems(patch.Terms),
+	}
+	if validation.HasSecret(out.Goal) || hasSecretIn(out.Clarifications) || hasSecretIn(out.Constraints) || hasSecretIn(out.Terms) {
+		return app.TaskMemoryState{}, false, app.NewError(app.CategoryValidation, "secret_blocked", "secret-like task memory cannot be saved", nil)
+	}
+	changed := out.Goal != "" || len(out.Clarifications) > 0 || len(out.Constraints) > 0 || len(out.Terms) > 0
+	return out, changed, nil
+}
+
+func normalizeTaskMemoryItems(items []string) []string {
+	out := make([]string, 0, len(items))
+	for _, item := range items {
+		item = truncateTaskMemoryText(strings.TrimSpace(item), taskMemoryMaxItemChars)
+		if item == "" {
+			continue
+		}
+		if !containsNormalizedTaskMemory(out, item) {
+			out = append(out, item)
+		}
+		if len(out) >= taskMemoryMaxItems {
+			break
+		}
+	}
+	return out
+}
+
+func appendUniqueTaskMemory(existing, updates []string) []string {
+	out := append([]string(nil), existing...)
+	for _, item := range updates {
+		if item == "" || containsNormalizedTaskMemory(out, item) {
+			continue
+		}
+		out = append(out, item)
+	}
+	if len(out) > taskMemoryMaxItems {
+		out = out[len(out)-taskMemoryMaxItems:]
+	}
+	return out
+}
+
+func containsNormalizedTaskMemory(items []string, value string) bool {
+	needle := normalizeTaskMemoryKey(value)
+	for _, item := range items {
+		if normalizeTaskMemoryKey(item) == needle {
+			return true
+		}
+	}
+	return false
+}
+
+func normalizeTaskMemoryKey(value string) string {
+	return strings.ToLower(strings.Join(strings.Fields(value), " "))
+}
+
+func truncateTaskMemoryText(value string, max int) string {
+	if len([]rune(value)) <= max {
+		return value
+	}
+	runes := []rune(value)
+	return strings.TrimSpace(string(runes[:max]))
 }
 
 func containsString(items []string, value string) bool {

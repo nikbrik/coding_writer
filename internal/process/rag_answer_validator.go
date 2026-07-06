@@ -189,6 +189,49 @@ func RepairRAGAnswerCitations(raw string, ctx app.RAGContext) string {
 	return "## Ответ\n" + strings.TrimSpace(sections.Answer) + "\n\n## Источники\n" + strings.Join(sourceLines, "\n") + "\n\n## Цитаты\n" + strings.Join(quoteLines, "\n")
 }
 
+func EnsureRAGAnswerCitations(raw string, ctx app.RAGContext) string {
+	if ctx.UnknownRequired || len(ctx.Chunks) == 0 {
+		return raw
+	}
+	sections, errs := ParseRAGAnswerSections(raw)
+	if len(errs) == 0 {
+		citationErrs, _ := ValidateRAGAnswerCitations(raw, ctx)
+		if len(citationErrs) == 0 {
+			return raw
+		}
+	}
+	answer := strings.TrimSpace(sections.Answer)
+	if answer == "" {
+		answer = strings.TrimSpace(raw)
+	}
+	if answer == "" {
+		answer = "не знаю. Не могу подтвердить ответ по найденным цитатам."
+	}
+	sourceLines, quoteLines := canonicalRAGCitationLines(ctx)
+	if len(sourceLines) == 0 || len(quoteLines) == 0 {
+		return raw
+	}
+	return "## Ответ\n" + answer + "\n\n## Источники\n" + strings.Join(sourceLines, "\n") + "\n\n## Цитаты\n" + strings.Join(quoteLines, "\n")
+}
+
+func canonicalRAGCitationLines(ctx app.RAGContext) ([]string, []string) {
+	limit := len(ctx.Chunks)
+	if limit > 3 {
+		limit = 3
+	}
+	sourceLines := make([]string, 0, limit)
+	quoteLines := make([]string, 0, limit)
+	for _, chunk := range ctx.Chunks[:limit] {
+		quote := canonicalRAGQuote(chunk.Text)
+		if chunk.Source == "" || chunk.Path == "" || chunk.Section == "" || chunk.ChunkID == "" || quote == "" {
+			continue
+		}
+		sourceLines = append(sourceLines, fmt.Sprintf("- source=%s path=%s section=%s chunk_id=%s score=%.2f", ragQuoteValue(chunk.Source), ragQuoteValue(chunk.Path), ragQuoteValue(chunk.Section), ragQuoteValue(chunk.ChunkID), chunk.Score))
+		quoteLines = append(quoteLines, fmt.Sprintf("- chunk_id=%s quote=%s", ragQuoteValue(chunk.ChunkID), ragQuoteValue(quote)))
+	}
+	return sourceLines, quoteLines
+}
+
 func ragAnswerContractApplies(action ActionKind, ctx app.RAGContext) bool {
 	if action != ActionAnswerQuestion {
 		return false
@@ -229,8 +272,13 @@ func groundedUnknownAnswer(ctx app.RAGContext) string {
 	return fmt.Sprintf("## Ответ\nне знаю по найденному контексту. Уточните вопрос или укажите файл, раздел или термин, который нужно искать.\n\n## Источники\n- нет релевантных источников выше порога min_score=%.2f\n\n## Цитаты\n- нет цитат: релевантные chunks не найдены", minScore)
 }
 
-func groundedFailureAnswer() string {
-	return "## Ответ\nне знаю. Не могу подтвердить ответ по найденным цитатам. Уточните вопрос или проверьте результаты через /rag search.\n\n## Источники\n- проверка источников не пройдена\n\n## Цитаты\n- проверка цитат не пройдена"
+func groundedFailureAnswer(ctx app.RAGContext) string {
+	answer := "## Ответ\nне знаю. Не могу подтвердить ответ по найденным цитатам. Уточните вопрос или проверьте результаты через /rag search."
+	sourceLines, quoteLines := canonicalRAGCitationLines(ctx)
+	if len(sourceLines) == 0 || len(quoteLines) == 0 {
+		return answer + "\n\n## Источники\n- проверка источников не пройдена\n\n## Цитаты\n- проверка цитат не пройдена"
+	}
+	return answer + "\n\n## Источники\n" + strings.Join(sourceLines, "\n") + "\n\n## Цитаты\n" + strings.Join(quoteLines, "\n")
 }
 
 func ragSectionCode(heading string) string {

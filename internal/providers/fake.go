@@ -288,6 +288,9 @@ func defaultValidatorJSON(prompt string) string {
 		}
 		return `{"violations":[]}`
 	}
+	if strings.Contains(lower, "out-of-band task memory extractor") {
+		return `{"goal":"сохранить цель Day 25 RAG диалога","clarifications":["пользователь уточнил проверку через реальные модели и TUI"],"constraints":["каждый RAG-ответ должен выводить источники"],"terms":["task memory = цель, уточнения, ограничения и термины диалога"]}`
+	}
 	if strings.Contains(lower, "out-of-band intent referee") {
 		action := "answer_question"
 		for _, candidate := range []string{"answer_question", "plan_task", "ask_clarification", "execute_plan_step", "summarize_execution", "review_output", "verify_criteria", "summarize_done", "propose_transition"} {

@@ -551,6 +551,7 @@ func TestRAGSearchRawCompareAndSettings(t *testing.T) {
 		t.Fatal(err)
 	}
 	rt.Config.ActiveModel = "fake/model"
+	rt.Config.OpenRouterBaseURL = "http://127.0.0.1:11434/v1"
 	rt.Provider = providers.NewFakeProvider()
 	if _, err := rag.BuildIndex(context.Background(), rag.IndexOptions{WorkspaceRoot: workspace, StorageRoot: filepath.Join(workspace, ".codingwriter")}, fakeRAGEmbedder{model: rag.DefaultModel}); err != nil {
 		t.Fatal(err)
@@ -602,6 +603,16 @@ func TestRAGSearchRawCompareAndSettings(t *testing.T) {
 	}
 	if rt.Config.ActiveModel != "fake/model" {
 		t.Fatalf("/rag settings should preserve active model, got %q", rt.Config.ActiveModel)
+	}
+	if rt.Config.OpenRouterBaseURL != "http://127.0.0.1:11434/v1" {
+		t.Fatalf("/rag settings should preserve runtime base URL, got %q", rt.Config.OpenRouterBaseURL)
+	}
+	persisted, err := rt.ConfigMgr.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if persisted.OpenRouterBaseURL != app.DefaultOpenRouterBaseURL {
+		t.Fatalf("/rag settings should not persist one-shot base URL, got %q", persisted.OpenRouterBaseURL)
 	}
 	rejected, err := handleRAGSlashResult(context.Background(), rt, []string{"/rag", "settings", "top-k-after", "999"})
 	if err != nil {
@@ -1112,7 +1123,8 @@ func TestAppMCPToolRunnerBlocksWriteOutsideAllowedPrefix(t *testing.T) {
 
 func TestMCPRemoveCommandRemovesConfiguredServer(t *testing.T) {
 	storageDir := t.TempDir()
-	add := newRootCommandForInvocation(&globalOptions{StorageDir: storageDir, Model: "fake/model"}, "cw")
+	addOpts := &globalOptions{StorageDir: storageDir, Model: "fake/model"}
+	add := newRootCommandForInvocation(addOpts, "cw")
 	var addOut bytes.Buffer
 	add.SetOut(&addOut)
 	add.SetErr(io.Discard)
@@ -1176,6 +1188,7 @@ func TestMCPCallCommandAcceptsPositionalToolArgs(t *testing.T) {
 	add.SetOut(io.Discard)
 	add.SetErr(io.Discard)
 	add.SetArgs([]string{
+		"--model", "fake/model",
 		"mcp", "add", "github-api",
 		"--command", os.Args[0],
 		"--arg=-test.run=^TestMCPWatchHelperProcess$",
@@ -1225,7 +1238,8 @@ func TestMCPWatchCommandCallsToolRepeatedly(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	watch := newRootCommandForInvocation(&globalOptions{StorageDir: storageDir, Model: "fake/model"}, "cw")
+	watchOpts := &globalOptions{StorageDir: storageDir, Model: "fake/model"}
+	watch := newRootCommandForInvocation(watchOpts, "cw")
 	var out bytes.Buffer
 	watch.SetOut(&out)
 	watch.SetErr(io.Discard)
@@ -1311,6 +1325,9 @@ func TestMCPWatchAgentCommandCallsToolAndLLM(t *testing.T) {
 	t.Setenv("GO_WANT_MCP_WATCH_HELPER", "1")
 	t.Setenv("ASSISTANT_PROVIDER", "fake")
 	storageDir := t.TempDir()
+	if err := app.NewConfigManager(storageDir).Save(app.AppConfig{StorageDir: storageDir, ActiveModel: "fake/model", MemoryModel: "fake/model"}); err != nil {
+		t.Fatal(err)
+	}
 	add := newRootCommandForInvocation(&globalOptions{StorageDir: storageDir, Model: "fake/model"}, "cw")
 	add.SetOut(io.Discard)
 	add.SetErr(io.Discard)
@@ -1331,6 +1348,7 @@ func TestMCPWatchAgentCommandCallsToolAndLLM(t *testing.T) {
 	watch.SetOut(&out)
 	watch.SetErr(io.Discard)
 	watch.SetArgs([]string{
+		"--model", "fake/model",
 		"mcp", "watch-agent", "github-api", "github_watch_summary",
 		"--interval", "1ms",
 		"--max-runs", "1",
@@ -2501,10 +2519,21 @@ func TestInitRequiresModel(t *testing.T) {
 	}
 }
 
-func TestInvalidModelSyntaxRejectedWithoutProviderCall(t *testing.T) {
+func TestMalformedModelSyntaxRejectedWithoutProviderCall(t *testing.T) {
 	t.Setenv("ASSISTANT_PROVIDER", "fake")
-	if _, err := newRuntime(context.Background(), &globalOptions{StorageDir: t.TempDir(), Model: "badmodel"}); err == nil || !strings.Contains(err.Error(), "invalid_model") {
+	if _, err := newRuntime(context.Background(), &globalOptions{StorageDir: t.TempDir(), Model: "bad model"}); err == nil || !strings.Contains(err.Error(), "invalid_model") {
 		t.Fatalf("want invalid_model, got %v", err)
+	}
+}
+
+func TestProviderListedModelWithoutSlashIsAccepted(t *testing.T) {
+	fake := providers.NewFakeProvider()
+	fake.Models = []string{"qwen2.5:0.5b"}
+	if err := validateModelID(context.Background(), fake, "qwen2.5:0.5b"); err != nil {
+		t.Fatal(err)
+	}
+	if err := validateModelID(context.Background(), fake, "missingmodel"); err == nil || !strings.Contains(err.Error(), "invalid_model") {
+		t.Fatalf("want invalid_model for unknown non-slash model, got %v", err)
 	}
 }
 
@@ -3155,6 +3184,27 @@ func TestTextOutputEscapesControlCharacters(t *testing.T) {
 	task := taskText(app.TaskState{ID: "task_test", Title: "bad\x1btitle", Stage: app.StagePlanning, CurrentStep: "step\x1b[31m", ExpectedAction: app.ExpectedUserInput, Status: app.TaskStatusActive})
 	if strings.ContainsRune(task, rune(0x1b)) || !strings.Contains(task, `\x1b`) {
 		t.Fatalf("task text control char not escaped: %q", task)
+	}
+}
+
+func TestTaskTextShowsTaskMemory(t *testing.T) {
+	task := taskText(app.TaskState{
+		ID:             "task_test",
+		Title:          "day 25",
+		Stage:          app.StagePlanning,
+		ExpectedAction: app.ExpectedUserInput,
+		Status:         app.TaskStatusActive,
+		TaskMemory: &app.TaskMemoryState{
+			Goal:           "держать цель RAG диалога",
+			Clarifications: []string{"проверка через TUI"},
+			Constraints:    []string{"ответы с источниками"},
+			Terms:          []string{"task memory = state"},
+		},
+	})
+	for _, want := range []string{"Task memory goal", "держать цель RAG", "Task memory clarifications", "проверка через TUI", "ответы с источниками", "task memory = state"} {
+		if !strings.Contains(task, want) {
+			t.Fatalf("task text missing %q:\n%s", want, task)
+		}
 	}
 }
 

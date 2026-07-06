@@ -21,6 +21,9 @@ func TestTaskStateMachinePauseResume(t *testing.T) {
 	if state.Stage != app.StagePlanning || state.Status != app.TaskStatusActive || state.ExpectedAction != app.ExpectedUserInput {
 		t.Fatalf("bad initial state: %+v", state)
 	}
+	if state.TaskMemory == nil || state.TaskMemory.Goal != "CLI assistant MVP" {
+		t.Fatalf("task memory goal not initialized: %+v", state.TaskMemory)
+	}
 	state, err = mgr.SetStep("реализовать MemoryManager")
 	if err != nil {
 		t.Fatal(err)
@@ -184,6 +187,37 @@ func TestTaskPlanCriteriaPersistAfterRestart(t *testing.T) {
 	}
 	if len(state.Plan) != 1 || state.Plan[0] != "build memory manager" || len(state.AcceptanceCriteria) != 1 || state.AcceptanceCriteria[0] != "memory layers are separate files" {
 		t.Fatalf("plan/criteria not restored: %+v", state)
+	}
+}
+
+func TestTaskMemoryMergePersistsAndRejectsSecrets(t *testing.T) {
+	dir := t.TempDir()
+	mgr := NewManager(dir)
+	if _, err := mgr.Start("day 25"); err != nil {
+		t.Fatal(err)
+	}
+	state, err := mgr.MergeTaskMemory(app.TaskMemoryState{
+		Goal:           "держать цель длинного RAG диалога",
+		Clarifications: []string{"проверять через TUI", "проверять через TUI"},
+		Constraints:    []string{"каждый ответ содержит источники"},
+		Terms:          []string{"task memory = цель, уточнения, ограничения, термины"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if state.TaskMemory == nil || state.TaskMemory.Goal == "" || len(state.TaskMemory.Clarifications) != 1 || state.TaskMemory.UpdatedAt == nil {
+		t.Fatalf("bad task memory merge: %+v", state.TaskMemory)
+	}
+	restarted := NewManager(dir)
+	state, err = restarted.Current()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if state.TaskMemory == nil || state.TaskMemory.Goal != "держать цель длинного RAG диалога" {
+		t.Fatalf("task memory not restored: %+v", state.TaskMemory)
+	}
+	if _, err := restarted.MergeTaskMemory(app.TaskMemoryState{Constraints: []string{"token: sk-abcdefghijklmnopqrstuvwxyz1234567890ABCDE"}}); err == nil || !strings.Contains(err.Error(), "secret_blocked") {
+		t.Fatalf("expected secret_blocked, got %v", err)
 	}
 }
 

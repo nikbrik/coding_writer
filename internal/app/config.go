@@ -2,9 +2,11 @@ package app
 
 import (
 	"errors"
+	"net"
 	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/nikbrik/coding_writer/internal/storage"
 )
@@ -128,7 +130,7 @@ func (m *ConfigManager) LoadEffective(opts ConfigOptions) (AppConfig, error) {
 	if cfg.OpenRouterBaseURL == "" {
 		cfg.OpenRouterBaseURL = DefaultOpenRouterBaseURL
 	}
-	if err := validateBaseURL(cfg.OpenRouterBaseURL); err != nil {
+	if err := validateBaseURL(cfg.OpenRouterBaseURL, opts.TrustOpenRouterBaseURL); err != nil {
 		return cfg, err
 	}
 	if err := validateTrustedBaseURL(cfg.OpenRouterBaseURL, cfg.TrustedOpenRouterBaseURLs, opts.TrustOpenRouterBaseURL); err != nil {
@@ -150,7 +152,7 @@ func (m *ConfigManager) Save(cfg AppConfig) error {
 	if cfg.OpenRouterBaseURL == "" {
 		cfg.OpenRouterBaseURL = DefaultOpenRouterBaseURL
 	}
-	if err := validateBaseURL(cfg.OpenRouterBaseURL); err != nil {
+	if err := validateBaseURL(cfg.OpenRouterBaseURL, false); err != nil {
 		return err
 	}
 	if err := validateTrustedBaseURL(cfg.OpenRouterBaseURL, cfg.TrustedOpenRouterBaseURLs, false); err != nil {
@@ -166,15 +168,27 @@ func (m *ConfigManager) Save(cfg AppConfig) error {
 	return nil
 }
 
-func validateBaseURL(raw string) error {
+func validateBaseURL(raw string, allowLoopbackHTTP bool) error {
 	parsed, err := url.Parse(raw)
 	if err != nil || parsed.Scheme == "" || parsed.Host == "" {
 		return NewError(CategoryValidation, "invalid_base_url", "OpenRouter base URL must be a valid HTTPS URL", err)
+	}
+	if parsed.Scheme == "http" && allowLoopbackHTTP && isLoopbackHost(parsed.Hostname()) {
+		return nil
 	}
 	if parsed.Scheme != "https" {
 		return NewError(CategoryValidation, "invalid_base_url", "OpenRouter base URL must use HTTPS", nil)
 	}
 	return nil
+}
+
+func isLoopbackHost(host string) bool {
+	host = strings.TrimSpace(strings.ToLower(host))
+	if host == "localhost" {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
 }
 
 func validateTrustedBaseURL(raw string, trusted []string, oneShotTrust bool) error {

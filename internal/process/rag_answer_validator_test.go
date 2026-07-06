@@ -38,6 +38,28 @@ RAG must cite source metadata.
 	}
 }
 
+func TestEnsureRAGAnswerCitationsAddsCanonicalSourcesAndQuotes(t *testing.T) {
+	ctx := app.RAGContext{
+		Mode: rag.ModeSemantic,
+		Chunks: []app.RAGChunk{{
+			Source:  "workspace",
+			Path:    "docs/rag.md",
+			Section: "RAG setup",
+			ChunkID: "chunk-setup",
+			Text:    "RAG setup installs the embedding model and builds the initial index.",
+			Score:   0.87,
+		}},
+	}
+	repaired := EnsureRAGAnswerCitations("## Ответ\nRAG setup builds the initial index.", ctx)
+	if !strings.Contains(repaired, `source="workspace"`) || !strings.Contains(repaired, `chunk_id="chunk-setup"`) || !strings.Contains(repaired, `score=0.87`) {
+		t.Fatalf("canonical citations missing:\n%s", repaired)
+	}
+	errs, _ := ValidateRAGAnswerCitations(repaired, ctx)
+	if len(errs) != 0 {
+		t.Fatalf("canonical citations should validate, got %+v\n%s", errs, repaired)
+	}
+}
+
 func TestValidateRAGAnswerCitationsRejectsInventedQuote(t *testing.T) {
 	ctx := app.RAGContext{
 		Mode: rag.ModeSemantic,

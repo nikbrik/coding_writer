@@ -202,7 +202,7 @@ func newRuntime(ctx context.Context, opts *globalOptions) (*runtime, error) {
 		cfg.MemoryModel = cfg.ActiveModel
 	}
 	if opts.Model != "" {
-		if err := validateModelSyntax(opts.Model); err != nil {
+		if err := validateModelBasic(opts.Model); err != nil {
 			return nil, err
 		}
 	}
@@ -448,10 +448,10 @@ func initCommand(opts *globalOptions) *cobra.Command {
 			if rt.Config.ActiveModel == "" {
 				return app.ErrorWithHint(app.CategoryProvider, "missing_model", "active model is required", "run assistant init --model <provider/model>", nil)
 			}
-			if err := validateModelSyntax(rt.Config.ActiveModel); err != nil {
+			if err := validateModelBasic(rt.Config.ActiveModel); err != nil {
 				return err
 			}
-			if err := validateModelSyntax(rt.Config.MemoryModel); err != nil {
+			if err := validateModelBasic(rt.Config.MemoryModel); err != nil {
 				return err
 			}
 			if err := rt.ConfigMgr.Save(rt.Config); err != nil {
@@ -4138,6 +4138,7 @@ func handleRAGSlashResult(ctx context.Context, rt *runtime, parts []string) (sla
 		if err != nil {
 			return slashContextResult{}, err
 		}
+		preserveRuntimeOnlyConfigFields(&cfg, rt.Config)
 		rt.Config = cfg
 		return slashContextResult{Output: "RAG: on", ActiveConfig: &rt.Config}, nil
 	case "off":
@@ -4149,6 +4150,7 @@ func handleRAGSlashResult(ctx context.Context, rt *runtime, parts []string) (sla
 		if err != nil {
 			return slashContextResult{}, err
 		}
+		preserveRuntimeOnlyConfigFields(&cfg, rt.Config)
 		rt.Config = cfg
 		return slashContextResult{Output: "RAG: off", ActiveConfig: &rt.Config}, nil
 	default:
@@ -4352,6 +4354,7 @@ func runRAGIndex(ctx context.Context, rt *runtime, enable bool) (string, error) 
 		if err != nil {
 			return "", err
 		}
+		preserveRuntimeOnlyConfigFields(&cfg, rt.Config)
 		rt.Config = cfg
 	}
 	embeddingsGenerated := result.Report.Fixed.Chunks + result.Report.Structural.Chunks
@@ -4744,6 +4747,7 @@ func ragSettingsText(ctx context.Context, rt *runtime, parts []string) (string, 
 	if err != nil {
 		return "RAG settings unchanged\nreason: " + err.Error(), nil
 	}
+	preserveRuntimeOnlyConfigFields(&cfg, rt.Config)
 	rt.Config = cfg
 	return renderRAGSettings(normalizeRAGSettings(rt.Config.RAG)), nil
 }
@@ -4768,6 +4772,13 @@ func preserveRuntimeConfigFields(dst *app.AppConfig, runtime app.AppConfig) {
 	}
 	if dst.ActiveProfileID == "" {
 		dst.ActiveProfileID = runtime.ActiveProfileID
+	}
+}
+
+func preserveRuntimeOnlyConfigFields(dst *app.AppConfig, runtime app.AppConfig) {
+	if strings.TrimSpace(runtime.OpenRouterBaseURL) != "" && runtime.OpenRouterBaseURL != app.DefaultOpenRouterBaseURL {
+		dst.OpenRouterBaseURL = runtime.OpenRouterBaseURL
+		dst.TrustedOpenRouterBaseURLs = append([]string(nil), runtime.TrustedOpenRouterBaseURLs...)
 	}
 }
 
@@ -5081,8 +5092,10 @@ func handleSlashResult(ctx context.Context, diag io.Writer, rt *runtime, session
 		}
 		return slashContextResult{ActiveSessionID: summary.ID, TaskCleared: true, Output: fmt.Sprintf("resumed chat: %s\ntask unchanged: none\nprofile unchanged: %s", summary.ID, emptyDash(rt.Config.ActiveProfileID))}, nil
 	case "/task":
-		if blocked := pendingContextBlock(ctx, rt, sessionID); blocked != "" {
-			return slashContextResult{Output: blocked, PendingBlocked: blocked}, nil
+		if !isReadOnlyTaskSlash(parts) {
+			if blocked := pendingContextBlock(ctx, rt, sessionID); blocked != "" {
+				return slashContextResult{Output: blocked, PendingBlocked: blocked}, nil
+			}
 		}
 		return handleTaskSlashResult(rt, sessionID, parts)
 	case "/profile":
@@ -5098,6 +5111,18 @@ func handleSlashResult(ctx context.Context, diag io.Writer, rt *runtime, session
 		var out bytes.Buffer
 		done, err := handleSlashLegacy(ctx, &out, diag, rt, sessionID, line)
 		return slashContextResult{Done: done, Output: strings.TrimSpace(out.String())}, err
+	}
+}
+
+func isReadOnlyTaskSlash(parts []string) bool {
+	if len(parts) == 1 {
+		return true
+	}
+	switch parts[1] {
+	case "current", "status", "list":
+		return true
+	default:
+		return false
 	}
 }
 
@@ -5960,31 +5985,44 @@ func providerDisclosureText(host string) string {
 }
 
 func validateModelSyntax(model string) error {
-	if strings.TrimSpace(model) == "" || strings.ContainsAny(model, " \t\n\r") || len(model) > 200 || !strings.Contains(model, "/") {
+	if err := validateModelBasic(model); err != nil {
+		return err
+	}
+	if !strings.Contains(model, "/") {
+		return app.ErrorWithHint(app.CategoryValidation, "invalid_model", "invalid model id", "model id must be in provider/model format, e.g. openai/gpt-4.1-mini", nil)
+	}
+	return nil
+}
+
+func validateModelBasic(model string) error {
+	if strings.TrimSpace(model) == "" || strings.ContainsAny(model, " \t\n\r") || len(model) > 200 {
 		return app.ErrorWithHint(app.CategoryValidation, "invalid_model", "invalid model id", "model id must be in provider/model format, e.g. openai/gpt-4.1-mini", nil)
 	}
 	return nil
 }
 
 func validateModelID(ctx context.Context, provider providers.LLMProvider, model string) error {
-	if err := validateModelSyntax(model); err != nil {
+	if err := validateModelBasic(model); err != nil {
 		return err
 	}
 	models, err := provider.ListModels(ctx)
 	if err != nil {
 		appErr := app.AsError(err)
 		if appErr.Category == app.CategoryProvider && appErr.Code == "missing_api_key" {
-			return nil
+			return validateModelSyntax(model)
 		}
 		return err
-	}
-	if len(models) == 0 {
-		return nil
 	}
 	for _, candidate := range models {
 		if candidate == model {
 			return nil
 		}
+	}
+	if len(models) == 0 {
+		return validateModelSyntax(model)
+	}
+	if err := validateModelSyntax(model); err != nil {
+		return err
 	}
 	return app.NewError(app.CategoryValidation, "invalid_model", "model id not found", nil)
 }
@@ -7028,6 +7066,12 @@ func taskText(state app.TaskState) string {
 	writeTaskSummary(&b, style, state)
 	writeField(&b, style, "Title", state.Title)
 	writeField(&b, style, "Objective", state.Objective)
+	if state.TaskMemory != nil {
+		writeField(&b, style, "Task memory goal", state.TaskMemory.Goal)
+		writeListBlock(&b, style, "Task memory clarifications", state.TaskMemory.Clarifications, 10)
+		writeListBlock(&b, style, "Task memory constraints", state.TaskMemory.Constraints, 10)
+		writeListBlock(&b, style, "Task memory terms", state.TaskMemory.Terms, 10)
+	}
 	writeListBlock(&b, style, "Decisions", state.Decisions, 10)
 	writeListBlock(&b, style, "Open questions", state.OpenQuestions, 10)
 	allowed := tasks.AllowedNext(state.Stage)

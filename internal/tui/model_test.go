@@ -113,6 +113,29 @@ func TestRAGViewShowsEnhancedMetadata(t *testing.T) {
 		}
 	}
 }
+
+func TestPlanViewShowsTaskMemory(t *testing.T) {
+	m := Model{task: &app.TaskState{
+		ID:             "task_1",
+		Title:          "Day 25",
+		Stage:          app.StagePlanning,
+		Status:         app.TaskStatusActive,
+		ExpectedAction: app.ExpectedUserInput,
+		Objective:      "RAG chat",
+		TaskMemory: &app.TaskMemoryState{
+			Goal:           "не потерять цель длинного диалога",
+			Clarifications: []string{"проверка через реальные модели и TUI"},
+			Constraints:    []string{"каждый ответ содержит источники"},
+			Terms:          []string{"RAG = retrieval augmented generation"},
+		},
+	}}
+	view := m.planView(100)
+	for _, want := range []string{"Task memory", "не потерять цель", "реальные модели", "источники", "RAG = retrieval"} {
+		if !strings.Contains(view, want) {
+			t.Fatalf("plan view missing %q:\n%s", want, view)
+		}
+	}
+}
 func (f *fakeBackend) SelectSession(ctx context.Context, sessionID, currentSessionID string) (SlashResponse, error) {
 	return SlashResponse{ActiveSessionID: sessionID, Output: "resumed chat: " + sessionID}, nil
 }
@@ -153,6 +176,22 @@ func (f *fakeBackend) Exchange(ctx context.Context, req ChatRequest) (ChatRespon
 	f.responses = f.responses[1:]
 	return resp, nil
 }
+
+func TestRunExchangeUsesBestEffortMemoryProposal(t *testing.T) {
+	fake := &fakeBackend{responses: []ChatResponse{{Answer: "ok"}}}
+	m := NewModel(context.Background(), fake)
+	msg := m.runExchange("hello")()
+	if _, ok := msg.(exchangeFinishedMsg); !ok {
+		t.Fatalf("unexpected message: %T", msg)
+	}
+	if len(fake.requests) != 1 {
+		t.Fatalf("expected one request, got %d", len(fake.requests))
+	}
+	if fake.requests[0].RequireMemoryProposal {
+		t.Fatalf("TUI chat should not hard-require memory proposal")
+	}
+}
+
 func (f *fakeBackend) Slash(ctx context.Context, sessionID, line string) (SlashResponse, error) {
 	switch line {
 	case "/resume":

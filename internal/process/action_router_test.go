@@ -93,6 +93,18 @@ func TestResolveActionKindPlanningOrdinaryQuestionIsAnswerQuestion(t *testing.T)
 	}
 }
 
+func TestResolveActionKindPlanningTaskMemoryStatementIsAnswerQuestion(t *testing.T) {
+	for _, input := range []string{
+		"Сохрани цель диалога и продолжай отвечать с источниками.",
+		"Цель диалога: проверить, что mini-chat в cw TUI отвечает только с RAG-контекстом и всегда показывает источники.",
+	} {
+		got := ResolveActionKind(input, app.StagePlanning, app.ExpectedUserInput)
+		if got != ActionAnswerQuestion {
+			t.Fatalf("%q: want answer_question, got %s", input, got)
+		}
+	}
+}
+
 func TestResolveActionKindPlanningQuestionAboutPlanIsAnswerQuestion(t *testing.T) {
 	got := ResolveActionKind("what is the plan?", app.StagePlanning, app.ExpectedUserInput)
 	if got != ActionAnswerQuestion {

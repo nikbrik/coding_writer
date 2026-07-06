@@ -90,6 +90,7 @@ func (c *ProcessController) RunExchange(ctx context.Context, input ExchangeInput
 	taskPtr := preflight.Task
 	stage := preflight.Stage
 	action := preflight.Action
+	explicitTaskMemoryInput := isTaskMemoryStatement(strings.ToLower(strings.TrimSpace(originalInput)))
 	improvedPrompt := ""
 	preWarnings := []string{}
 	if !input.RenderOnly && !input.SkipPromptImprovement && strings.TrimSpace(originalInput) != "" {
@@ -169,6 +170,14 @@ func (c *ProcessController) RunExchange(ctx context.Context, input ExchangeInput
 		stage = taskPtr.Stage
 		action = ResolveActionKind(input.Input, stage, taskPtr.ExpectedAction)
 	}
+	if !input.RenderOnly {
+		if updated := c.mergeExplicitTaskMemoryFromInput(sessionID, taskPtr, input.Input, stage, action); updated != nil {
+			taskPtr = updated
+		}
+		if explicitTaskMemoryInput {
+			action = ActionAnswerQuestion
+		}
+	}
 	if !input.RenderOnly && c.SemanticValidator == nil && taskPtr != nil && taskPtr.Stage == app.StageExecution && len(input.TrustedEvidence) > 0 && isReadyForExecutionReviewIntent(input.Input) {
 		from := taskPtr.Stage
 		transition, err := c.lifecycle().Apply(LifecycleTransitionRequest{
@@ -236,7 +245,7 @@ func (c *ProcessController) RunExchange(ctx context.Context, input ExchangeInput
 		_ = c.saveAudit(sessionID, &state, app.StageValidation, ActionReviewOutput, "accepted", nil, "", "", c.Model, auditTransitionSource(TransitionSourceTrustedVerification), auditTransitionSignal(SignalReadyForDone), auditEvidenceRefs(input.TrustedEvidence))
 		return &ExchangeResult{Answer: trustedValidationReviewAnswer(), Model: c.Model, Proposal: noSaveProposal(sessionID), Warnings: append(preWarnings, reviewWarnings...)}, nil
 	}
-	if !input.RenderOnly && c.SemanticValidator != nil && !input.SkipSemanticIntent {
+	if !input.RenderOnly && c.SemanticValidator != nil && !input.SkipSemanticIntent && !explicitTaskMemoryInput {
 		deterministicAction := action
 		_ = c.saveAudit(sessionID, taskPtr, stage, action, "semantic_intent_call", nil, "", "", c.Model)
 		intent, err := c.SemanticValidator.ResolveIntent(ctx, SemanticIntentInput{
@@ -248,10 +257,10 @@ func (c *ProcessController) RunExchange(ctx context.Context, input ExchangeInput
 			Task:           taskPtr,
 		})
 		if err != nil {
-			_ = c.saveAudit(sessionID, taskPtr, stage, action, "rejected", []string{app.AsError(err).Message}, "", "", c.Model, auditError(err))
-			return nil, err
-		}
-		if intent.Confidence >= 0.65 && intent.ActionKind.Valid() {
+			appErr := app.AsError(err)
+			_ = c.saveAudit(sessionID, taskPtr, stage, action, "semantic_intent_skipped", []string{appErr.Message}, "", "", c.Model, auditError(err))
+			preWarnings = append(preWarnings, "semantic intent skipped: "+appErr.Code)
+		} else if intent.Confidence >= 0.65 && intent.ActionKind.Valid() {
 			action = intent.ActionKind
 			semanticSignal = intent.TransitionSignal
 			action = actionForSemanticSignal(stage, action, semanticSignal)
@@ -519,6 +528,7 @@ func (c *ProcessController) RunExchange(ctx context.Context, input ExchangeInput
 		if err := c.saveSafeAnswerExchange(ctx, sessionID, profile, taskPtr, pausedGeneric, originalInput, answer, result, stage, action); err != nil {
 			return result, err
 		}
+		c.updateTaskMemoryFromExchange(ctx, sessionID, taskPtr, originalInput, answer, result, stage, action, input.RAGContext)
 		return result, nil
 	}
 
@@ -575,6 +585,7 @@ func (c *ProcessController) RunExchange(ctx context.Context, input ExchangeInput
 			normalizeParsedActionForOutput(stage, &parsed)
 			if ragAnswerContractApplies(action, input.RAGContext) {
 				repaired := RepairRAGAnswerCitations(parsed.Raw, input.RAGContext)
+				repaired = EnsureRAGAnswerCitations(repaired, input.RAGContext)
 				if repaired != parsed.Raw {
 					parsed.Raw = repaired
 					lastRaw = repaired
@@ -649,7 +660,7 @@ func (c *ProcessController) RunExchange(ctx context.Context, input ExchangeInput
 			if auditErr := c.saveAudit(sessionID, taskPtr, stage, action, "rag_grounding_failed", validatorErrors, "", "", result.Model); auditErr != nil {
 				result.Warnings = append(result.Warnings, "process audit skipped: "+app.AsError(auditErr).Code)
 			}
-			answer := groundedFailureAnswer()
+			answer := groundedFailureAnswer(input.RAGContext)
 			result.Answer = answer
 			result.Messages = messages
 			result.RenderedPrompt = renderMessages(messages)
@@ -660,6 +671,7 @@ func (c *ProcessController) RunExchange(ctx context.Context, input ExchangeInput
 			if err := c.saveSafeAnswerExchange(ctx, sessionID, profile, taskPtr, pausedGeneric, originalInput, answer, result, stage, action); err != nil {
 				return result, err
 			}
+			c.updateTaskMemoryFromExchange(ctx, sessionID, taskPtr, originalInput, answer, result, stage, action, input.RAGContext)
 			return result, nil
 		}
 		if auditErr := c.saveAudit(sessionID, taskPtr, stage, action, "rejected", validatorErrors, "", "", result.Model); auditErr != nil {
@@ -763,6 +775,7 @@ func (c *ProcessController) RunExchange(ctx context.Context, input ExchangeInput
 		}
 		taskPtr = &state
 	}
+	c.updateTaskMemoryFromExchange(ctx, sessionID, taskPtr, originalInput, lastRaw, result, stage, action, input.RAGContext)
 
 	memoryModel := c.MemoryModel
 	if memoryModel == "" {
@@ -844,10 +857,117 @@ func (c *ProcessController) saveSafeAnswerExchange(ctx context.Context, sessionI
 	return nil
 }
 
+func (c *ProcessController) updateTaskMemoryFromExchange(ctx context.Context, sessionID string, task *app.TaskState, userInput, assistantAnswer string, result *ExchangeResult, stage app.TaskStage, action ActionKind, ragContext app.RAGContext) {
+	if c == nil || c.Tasks == nil || task == nil || task.Status != app.TaskStatusActive || task.Stage == app.StageDone {
+		return
+	}
+	patch := explicitTaskMemoryFromUserInput(userInput)
+	if c.SemanticValidator != nil {
+		_ = c.saveAudit(sessionID, task, stage, action, "task_memory_call", nil, "", "", c.Model)
+		extracted, err := c.SemanticValidator.ExtractTaskMemory(ctx, TaskMemoryExtractionInput{
+			SessionID:       sessionID,
+			UserInput:       userInput,
+			AssistantAnswer: assistantAnswer,
+			Stage:           stage,
+			ActionKind:      action,
+			Task:            task,
+			RAGContext:      ragContext,
+		})
+		if err != nil {
+			if result != nil {
+				result.Warnings = append(result.Warnings, "task memory semantic extraction skipped: "+app.AsError(err).Code)
+			}
+			_ = c.saveAudit(sessionID, task, stage, action, "task_memory_skipped", []string{app.AsError(err).Message}, "", "", c.Model, auditError(err))
+		} else {
+			currentGoal := ""
+			if task.TaskMemory != nil {
+				currentGoal = task.TaskMemory.Goal
+			}
+			if strings.TrimSpace(patch.Goal) == "" && strings.TrimSpace(currentGoal) == "" && strings.TrimSpace(extracted.Goal) != "" {
+				patch.Goal = extracted.Goal
+			}
+			patch.Clarifications = append(patch.Clarifications, extracted.Clarifications...)
+			patch.Constraints = append(patch.Constraints, extracted.Constraints...)
+			patch.Terms = append(patch.Terms, extracted.Terms...)
+		}
+	}
+	if strings.TrimSpace(patch.Goal) == "" && len(patch.Clarifications) == 0 && len(patch.Constraints) == 0 && len(patch.Terms) == 0 {
+		return
+	}
+	updated, err := c.Tasks.MergeTaskMemory(patch)
+	if err != nil {
+		if result != nil {
+			result.Warnings = append(result.Warnings, "task memory skipped: "+app.AsError(err).Code)
+		}
+		_ = c.saveAudit(sessionID, task, stage, action, "task_memory_skipped", []string{app.AsError(err).Message}, "", "", c.Model, auditError(err))
+		return
+	}
+	if updated.TaskMemory == nil {
+		return
+	}
+	details := []string{
+		fmt.Sprintf("goal=%t", strings.TrimSpace(patch.Goal) != ""),
+		fmt.Sprintf("clarifications=%d", len(patch.Clarifications)),
+		fmt.Sprintf("constraints=%d", len(patch.Constraints)),
+		fmt.Sprintf("terms=%d", len(patch.Terms)),
+	}
+	_ = c.saveAudit(sessionID, &updated, stage, action, "task_memory_updated", details, "", "", c.Model)
+}
+
+func (c *ProcessController) mergeExplicitTaskMemoryFromInput(sessionID string, task *app.TaskState, userInput string, stage app.TaskStage, action ActionKind) *app.TaskState {
+	if c == nil || c.Tasks == nil || task == nil || task.Status != app.TaskStatusActive || task.Stage == app.StageDone {
+		return nil
+	}
+	patch := explicitTaskMemoryFromUserInput(userInput)
+	if strings.TrimSpace(patch.Goal) == "" && len(patch.Clarifications) == 0 && len(patch.Constraints) == 0 && len(patch.Terms) == 0 {
+		return nil
+	}
+	updated, err := c.Tasks.MergeTaskMemory(patch)
+	if err != nil {
+		_ = c.saveAudit(sessionID, task, stage, action, "task_memory_skipped", []string{app.AsError(err).Message}, "", "", c.Model, auditError(err))
+		return nil
+	}
+	_ = c.saveAudit(sessionID, &updated, stage, action, "task_memory_updated", []string{"explicit=true"}, "", "", c.Model)
+	return &updated
+}
+
+func explicitTaskMemoryFromUserInput(input string) app.TaskMemoryState {
+	line := strings.TrimSpace(input)
+	trimmed := strings.Trim(line, " \t\r\n-–—")
+	lower := strings.ToLower(trimmed)
+	afterColon := func(s string) string {
+		if idx := strings.Index(s, ":"); idx >= 0 {
+			return strings.TrimSpace(s[idx+1:])
+		}
+		return ""
+	}
+	var out app.TaskMemoryState
+	if strings.HasPrefix(lower, "цель") || strings.HasPrefix(lower, "goal") {
+		out.Goal = afterColon(trimmed)
+		if out.Goal == "" {
+			out.Goal = trimmed
+		}
+	}
+	if strings.HasPrefix(lower, "ограничение") || strings.HasPrefix(lower, "constraint") {
+		if value := afterColon(trimmed); value != "" {
+			out.Constraints = []string{value}
+		}
+	}
+	if strings.HasPrefix(lower, "термин") || strings.HasPrefix(lower, "зафиксируй термин") || strings.HasPrefix(lower, "term") {
+		if value := afterColon(trimmed); value != "" {
+			out.Terms = []string{value}
+		}
+	}
+	return out
+}
+
 func shouldSkipBrokenSemanticValidator(err error, parsed ParsedResponse) bool {
 	appErr := app.AsError(err)
-	if appErr.Category != app.CategoryValidation || appErr.Code != "semantic_validator_invalid_json" {
+	if appErr.Category != app.CategoryValidation || (appErr.Code != "semantic_validator_invalid_json" && appErr.Code != "semantic_validator_invalid") {
 		return false
+	}
+	if parsed.ActionKind == ActionAnswerQuestion {
+		return true
 	}
 	if parsed.Stage != app.StageExecution || parsed.Execution == nil {
 		return false
@@ -1038,12 +1158,16 @@ func (c *ProcessController) checkInvariantPolicy(ctx context.Context, sessionID,
 	if c == nil || c.Invariants == nil {
 		return nil, nil
 	}
-	if allowSemantic && c.InvariantValidator != nil {
+	useSemanticInvariants := allowSemantic && c.InvariantValidator != nil
+	if direction == "input" && action == ActionAnswerQuestion && (strings.Contains(text, "/rag") || isTaskMemoryStatement(strings.ToLower(strings.TrimSpace(text)))) {
+		useSemanticInvariants = false
+	}
+	if useSemanticInvariants {
 		items, err := c.Invariants.List(ctx)
 		if err != nil {
 			return nil, err
 		}
-		return c.InvariantValidator.ValidateInvariants(ctx, InvariantValidationInput{
+		violations, err := c.InvariantValidator.ValidateInvariants(ctx, InvariantValidationInput{
 			SessionID:  sessionID,
 			Direction:  direction,
 			Text:       text,
@@ -1052,6 +1176,14 @@ func (c *ProcessController) checkInvariantPolicy(ctx context.Context, sessionID,
 			Task:       task,
 			Invariants: items,
 		})
+		if err == nil {
+			return violations, nil
+		}
+		appErr := app.AsError(err)
+		if appErr.Category != app.CategoryValidation || (appErr.Code != "semantic_validator_invalid_json" && appErr.Code != "semantic_validator_invalid") {
+			return nil, err
+		}
+		_ = c.saveAudit(sessionID, task, stage, action, "semantic_invariants_skipped", []string{appErr.Message}, "", "", c.Model, auditError(err))
 	}
 	switch direction {
 	case "input":
@@ -1209,6 +1341,9 @@ func actionForSemanticSignal(stage app.TaskStage, action ActionKind, signal stri
 
 func constrainSemanticActionToContext(stage app.TaskStage, deterministic, semantic ActionKind) ActionKind {
 	if stage == "" {
+		return deterministic
+	}
+	if stage == app.StagePlanning && deterministic == ActionAnswerQuestion && semantic == ActionPlanTask {
 		return deterministic
 	}
 	if stage == app.StageExecution && deterministic == ActionSummarizeExecution {

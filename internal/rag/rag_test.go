@@ -2,6 +2,7 @@ package rag
 
 import (
 	"context"
+	"encoding/json"
 	"math"
 	"net/http"
 	"net/http/httptest"
@@ -19,6 +20,7 @@ func TestScanWorkspaceIgnoresUnsafeAndFindsDocsCode(t *testing.T) {
 	writeFile(t, root, "internal/app.go", "package internal\n\nfunc Run() {}\n")
 	writeFile(t, root, ".git/config", "secret")
 	writeFile(t, root, ".codingwriter/rag/index.jsonl", "ignore")
+	writeFile(t, root, ".tmp/go-cache/cache.json", `{"ignore":true}`)
 	writeFile(t, root, "image.png", "\x00\x01")
 
 	docs, ignored, err := ScanWorkspace(ScanOptions{WorkspaceRoot: root})
@@ -210,6 +212,39 @@ func TestOllamaEmbedderFallsBackToLegacyEmbeddings(t *testing.T) {
 	}
 	if len(vectors) != 2 || len(vectors[0]) != 2 || math.Abs(vectors[0][0]-0.6) > 1e-9 || math.Abs(vectors[0][1]-0.8) > 1e-9 {
 		t.Fatalf("unexpected normalized vectors: %#v", vectors)
+	}
+}
+
+func TestOllamaEmbedderTruncatesOversizedInputs(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/embed" {
+			http.NotFound(w, r)
+			return
+		}
+		var body struct {
+			Input []string `json:"input"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Fatal(err)
+		}
+		if len(body.Input) != 1 {
+			t.Fatalf("unexpected input count: %d", len(body.Input))
+		}
+		if got := len([]rune(body.Input[0])); got != ollamaEmbeddingMaxRunes {
+			t.Fatalf("expected truncated input length %d, got %d", ollamaEmbeddingMaxRunes, got)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"embeddings":[[1,0]]}`))
+	}))
+	t.Cleanup(server.Close)
+
+	embedder := &OllamaEmbedder{BaseURL: server.URL, ModelID: "bge-m3", Client: server.Client()}
+	vectors, err := embedder.Embed(context.Background(), []string{strings.Repeat("x", ollamaEmbeddingMaxRunes+100)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(vectors) != 1 || len(vectors[0]) != 2 {
+		t.Fatalf("unexpected vectors: %#v", vectors)
 	}
 }
 

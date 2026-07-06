@@ -124,6 +124,14 @@ func TestDecodeInvariantValidationJSONAcceptsObjectOrArray(t *testing.T) {
 	if len(arrayOut.Violations) != 1 || arrayOut.Violations[0].InvariantID != "go" {
 		t.Fatalf("unexpected array decode: %+v", arrayOut)
 	}
+
+	var singleOut invariantValidationResult
+	if err := decodeInvariantValidationJSON(`{"invariant_id":"go","severity":"block","problem":"p","evidence":"e"}`, &singleOut); err != nil {
+		t.Fatalf("single violation decode failed: %v", err)
+	}
+	if len(singleOut.Violations) != 1 || singleOut.Violations[0].InvariantID != "go" {
+		t.Fatalf("unexpected single violation decode: %+v", singleOut)
+	}
 }
 
 func TestSemanticInvariantValidatorKeepsRealStackReplacementViolation(t *testing.T) {
@@ -142,6 +150,104 @@ func TestSemanticInvariantValidatorKeepsRealStackReplacementViolation(t *testing
 	}
 	if len(violations) != 1 || violations[0].InvariantID != "stack.go" {
 		t.Fatalf("real stack replacement violation should remain: %+v", violations)
+	}
+}
+
+func TestSemanticInvariantValidatorIgnoresViolationWithoutEvidence(t *testing.T) {
+	fake := providers.NewFakeProvider()
+	fake.ValidatorResponses = []string{`{"violations":[{"invariant_id":"security.no_secrets","severity":"block","problem":"secret mentioned","evidence":""}]}`}
+	validator := NewSemanticValidator(fake, "fake/model")
+	violations, err := validator.ValidateInvariants(context.Background(), InvariantValidationInput{
+		SessionID:  "s1",
+		Direction:  "input",
+		Text:       "Ответь одним словом: ok",
+		ActionKind: ActionAnswerQuestion,
+		Invariants: []app.Invariant{{ID: "security.no_secrets", Kind: "security", Severity: "block"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(violations) != 0 {
+		t.Fatalf("semantic invariant without evidence should be ignored: %+v", violations)
+	}
+}
+
+func TestSemanticInvariantValidatorIgnoresTaskScopeWithoutTask(t *testing.T) {
+	fake := providers.NewFakeProvider()
+	fake.ValidatorResponses = []string{`{"violations":[{"invariant_id":"task.done_terminal","severity":"block","problem":"done is terminal","evidence":"ok"}]}`}
+	validator := NewSemanticValidator(fake, "fake/model")
+	violations, err := validator.ValidateInvariants(context.Background(), InvariantValidationInput{
+		SessionID:  "s1",
+		Direction:  "input",
+		Text:       "ok",
+		ActionKind: ActionAnswerQuestion,
+		Task:       nil,
+		Invariants: []app.Invariant{{ID: "task.done_terminal", Scope: "task", Kind: "process", Severity: "block"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(violations) != 0 {
+		t.Fatalf("task-scoped invariant without active task should be ignored: %+v", violations)
+	}
+}
+
+func TestSemanticInvariantValidatorIgnoresDoneTerminalBeforeDone(t *testing.T) {
+	fake := providers.NewFakeProvider()
+	fake.ValidatorResponses = []string{`{"violations":[{"invariant_id":"task.done_terminal","severity":"block","problem":"done is terminal","evidence":"готово"}]}`}
+	validator := NewSemanticValidator(fake, "fake/model")
+	violations, err := validator.ValidateInvariants(context.Background(), InvariantValidationInput{
+		SessionID:  "s1",
+		Direction:  "input",
+		Text:       "готово",
+		Stage:      app.StagePlanning,
+		ActionKind: ActionAnswerQuestion,
+		Task:       &app.TaskState{ID: "task1", Stage: app.StagePlanning},
+		Invariants: []app.Invariant{{ID: "task.done_terminal", Scope: "task", Kind: "process", Severity: "block"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(violations) != 0 {
+		t.Fatalf("done-terminal invariant before done should be ignored: %+v", violations)
+	}
+}
+
+func TestSemanticInvariantValidatorIgnoresUnknownInvariantID(t *testing.T) {
+	fake := providers.NewFakeProvider()
+	fake.ValidatorResponses = []string{`{"violations":[{"invariant_id":"missing.rule","severity":"block","problem":"unknown","evidence":"ok"}]}`}
+	validator := NewSemanticValidator(fake, "fake/model")
+	violations, err := validator.ValidateInvariants(context.Background(), InvariantValidationInput{
+		SessionID:  "s1",
+		Direction:  "input",
+		Text:       "ok",
+		ActionKind: ActionAnswerQuestion,
+		Invariants: []app.Invariant{{ID: "security.no_secrets", Kind: "security", Severity: "block"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(violations) != 0 {
+		t.Fatalf("unknown invariant id should be ignored: %+v", violations)
+	}
+}
+
+func TestSemanticInvariantValidatorRequiresEvidenceFromCheckedText(t *testing.T) {
+	fake := providers.NewFakeProvider()
+	fake.ValidatorResponses = []string{`{"violations":[{"invariant_id":"process.app_owns_state","severity":"block","problem":"rule citation","evidence":"do not mutate task state"}]}`}
+	validator := NewSemanticValidator(fake, "fake/model")
+	violations, err := validator.ValidateInvariants(context.Background(), InvariantValidationInput{
+		SessionID:  "s1",
+		Direction:  "input",
+		Text:       "Ответь одним словом: ok",
+		ActionKind: ActionAnswerQuestion,
+		Invariants: []app.Invariant{{ID: "process.app_owns_state", Kind: "process", Severity: "block", Content: "do not mutate task state"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(violations) != 0 {
+		t.Fatalf("evidence absent from checked text should be ignored: %+v", violations)
 	}
 }
 

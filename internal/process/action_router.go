@@ -35,6 +35,9 @@ func ResolveActionKind(input string, stage app.TaskStage, expectedAction app.Exp
 		if hasExplicitTransitionNegation(normalized) {
 			return ActionAnswerQuestion
 		}
+		if isTaskMemoryStatement(normalized) {
+			return ActionAnswerQuestion
+		}
 		if containsAny(normalized, []string{"готов", "ready", "execute", "реализуй", "implement", "proceed", "продолжай", "continue"}) {
 			return ActionProposeTransition
 		}
@@ -121,6 +124,10 @@ func startsWithAny(text string, prefixes []string) bool {
 
 func looksLikeClarification(normalized string) bool {
 	return containsAny(normalized, []string{"?", "что", "как", "почему", "какой", "какие", "объясни", "расскажи", "what", "how", "why", "which", "explain"})
+}
+
+func isTaskMemoryStatement(normalized string) bool {
+	return startsWithAny(normalized, []string{"цель ", "цель:", "цель диалога", "goal ", "goal:", "ограничение ", "ограничение:", "constraint ", "constraint:", "термин ", "термин:", "зафиксируй термин", "term ", "term:", "сохрани цель", "save goal"})
 }
 
 func isReadyForExecutionReviewIntent(normalized string) bool {

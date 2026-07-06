@@ -95,7 +95,7 @@ func ScanWorkspace(opts ScanOptions) ([]Document, []string, error) {
 func ignoredDir(rel string) bool {
 	first := strings.Split(filepath.ToSlash(rel), "/")[0]
 	switch first {
-	case ".git", ".codingwriter", ".assistant", ".cache", ".pytest_cache", ".kilo", "artifacts", "Artifacts", "manual_scratch", "tmp", "temp", "build", "dist", "coverage", "__pycache__":
+	case ".git", ".codingwriter", ".assistant", ".cache", ".pytest_cache", ".kilo", ".tmp", "artifacts", "Artifacts", "manual_scratch", "tmp", "temp", "build", "dist", "coverage", "__pycache__":
 		return true
 	default:
 		return false

@@ -175,6 +175,7 @@ type TaskState struct {
 	Microtasks                        []MicrotaskState       `json:"microtasks,omitempty"`
 	Decisions                         []string               `json:"decisions"`
 	OpenQuestions                     []string               `json:"open_questions"`
+	TaskMemory                        *TaskMemoryState       `json:"task_memory,omitempty"`
 	PendingPlanning                   *PlanningProposalState `json:"pending_planning,omitempty"`
 	LastSessionID                     string                 `json:"last_session_id,omitempty"`
 	ArchivedAt                        *time.Time             `json:"archived_at,omitempty"`
@@ -194,6 +195,14 @@ type TaskState struct {
 	PausedAt                          *time.Time             `json:"paused_at,omitempty"`
 	ResumedAt                         *time.Time             `json:"resumed_at,omitempty"`
 	UpdatedAt                         time.Time              `json:"updated_at"`
+}
+
+type TaskMemoryState struct {
+	Goal           string     `json:"goal,omitempty"`
+	Clarifications []string   `json:"clarifications,omitempty"`
+	Constraints    []string   `json:"constraints,omitempty"`
+	Terms          []string   `json:"terms,omitempty"`
+	UpdatedAt      *time.Time `json:"updated_at,omitempty"`
 }
 
 type PlanningProposalState struct {

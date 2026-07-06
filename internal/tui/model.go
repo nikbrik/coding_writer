@@ -1405,6 +1405,23 @@ func (m Model) planView(width int) string {
 			lines = append(lines, "- "+safe(c))
 		}
 	}
+	if m.task.TaskMemory != nil {
+		lines = append(lines, "Task memory:")
+		if strings.TrimSpace(m.task.TaskMemory.Goal) != "" {
+			lines = append(lines, "Goal: "+safe(m.task.TaskMemory.Goal))
+		}
+		appendTaskMemoryLines := func(label string, items []string) {
+			for i, item := range items {
+				if i >= 4 {
+					break
+				}
+				lines = append(lines, label+": "+safe(item))
+			}
+		}
+		appendTaskMemoryLines("Clarification", m.task.TaskMemory.Clarifications)
+		appendTaskMemoryLines("Constraint", m.task.TaskMemory.Constraints)
+		appendTaskMemoryLines("Term", m.task.TaskMemory.Terms)
+	}
 	if len(m.task.Microtasks) > 0 {
 		lines = append(lines, "Microtasks:")
 		for _, mt := range m.task.Microtasks {
@@ -1516,7 +1533,6 @@ func (m *Model) loadInitial() tea.Cmd {
 }
 
 func (m *Model) loadCurrentState() tea.Cmd {
-	sessionID := m.sessionID
 	includeTask := m.task != nil && m.task.ID != ""
 	return func() tea.Msg {
 		msg := initialLoadedMsg{mode: "refresh"}
@@ -1526,9 +1542,6 @@ func (m *Model) loadCurrentState() tea.Cmd {
 			} else if ok {
 				msg.task = &task
 			}
-		}
-		if proposal, ok, err := m.backend.LatestPendingProposal(m.ctx, sessionID); err == nil && ok {
-			msg.proposal = &proposal
 		}
 		return msg
 	}
@@ -1636,7 +1649,7 @@ func (m Model) runExchange(text string) tea.Cmd {
 	sessionID := m.sessionID
 	ignoreCurrentTask := m.task == nil || m.task.ID == ""
 	return func() tea.Msg {
-		resp, err := m.backend.Exchange(m.ctx, ChatRequest{SessionID: sessionID, Input: text, RequireMemoryProposal: true, IgnoreCurrentTask: ignoreCurrentTask})
+		resp, err := m.backend.Exchange(m.ctx, ChatRequest{SessionID: sessionID, Input: text, RequireMemoryProposal: false, IgnoreCurrentTask: ignoreCurrentTask})
 		return exchangeFinishedMsg{input: text, resp: resp, err: err}
 	}
 }
@@ -1734,9 +1747,6 @@ func (m *Model) applyResponse(resp ChatResponse) {
 	m.contextExpanded = true
 	if resp.Task != nil {
 		m.task = resp.Task
-	}
-	if resp.Proposal != nil {
-		m.proposal = resp.Proposal
 	}
 	m.audit = resp.AuditEvents
 	m.ragContext = resp.RAGContext

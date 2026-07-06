@@ -268,7 +268,7 @@ func TestProcessControllerSemanticInvariantInputConflictSkipsChatProvider(t *tes
 	ctrl, fake, _ := newTestController(t)
 	ctrl.InvariantValidator = NewSemanticValidator(fake, "fake/model")
 	fake.ValidatorResponse = `{"violations":[{"invariant_id":"stack.go","severity":"block","problem":"semantic conflict with Go MVP stack","evidence":"rewrite to Python"}]}`
-	_, err := ctrl.RunExchange(ctx, ExchangeInput{SessionID: "s1", Input: "сделай реализацию на другом языке"})
+	_, err := ctrl.RunExchange(ctx, ExchangeInput{SessionID: "s1", Input: "rewrite to Python"})
 	if err == nil || app.AsError(err).Code != "invariant_conflict" {
 		t.Fatalf("want invariant_conflict, got %v", err)
 	}
@@ -652,6 +652,103 @@ RAG must cite source metadata.
 	if got := memoryContents(records); !strings.Contains(got, "RAG must cite source metadata") {
 		t.Fatalf("accepted grounded answer was not persisted: %+v", records)
 	}
+}
+
+func TestProcessControllerRAGAnswerUpdatesTaskMemoryForNextPrompt(t *testing.T) {
+	ctx := context.Background()
+	ctrl, fake, _ := newTestController(t)
+	ctrl.SemanticValidator = NewSemanticValidator(fake, "fake/model")
+	ctrl.Builder = taskAwarePromptBuilder{base: newTestPromptBuilder()}
+	if _, err := ctrl.Tasks.Start("Day 25 RAG task memory"); err != nil {
+		t.Fatal(err)
+	}
+	fake.ChatResponse = `## Ответ
+RAG must cite source metadata.
+
+## Источники
+- source="lecture" path="docs/rag.md" section="RAG" chunk_id="chunk-1" score=0.91
+
+## Цитаты
+- chunk_id="chunk-1" quote="RAG must cite source metadata"`
+	fake.ValidatorResponses = []string{
+		`{"verdict":"pass","findings":[]}`,
+		`{"verdict":"pass","findings":[]}`,
+		`{"goal":"не потерять цель длинного RAG диалога","clarifications":["проверка идет через реальные модели и TUI"],"constraints":["каждый ответ должен содержать источники"],"terms":["task state = память цели, уточнений, ограничений и терминов"]}`,
+	}
+
+	res, err := ctrl.RunExchange(ctx, ExchangeInput{
+		SessionID:          "rag_task_memory",
+		Input:              "Отвечай с источниками и помни, что проверка идет через реальные модели и TUI.",
+		ActionKind:         ActionAnswerQuestion,
+		SkipSemanticIntent: true,
+		RAGContext: app.RAGContext{
+			Mode: "semantic",
+			Chunks: []app.RAGChunk{{
+				Source:  "lecture",
+				Path:    "docs/rag.md",
+				Section: "RAG",
+				ChunkID: "chunk-1",
+				Text:    "RAG must cite source metadata.",
+				Score:   0.91,
+			}},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(res.Answer, "## Источники") {
+		t.Fatalf("expected RAG sources in answer: %q", res.Answer)
+	}
+	state, err := ctrl.Tasks.Current()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if state.TaskMemory == nil || state.TaskMemory.Goal != "Day 25 RAG task memory" {
+		t.Fatalf("task memory not saved: %+v", state.TaskMemory)
+	}
+	if got := strings.Join(state.TaskMemory.Constraints, "\n"); !strings.Contains(got, "источники") {
+		t.Fatalf("task memory constraints missing sources rule: %+v", state.TaskMemory)
+	}
+	rendered, err := ctrl.RunExchange(ctx, ExchangeInput{
+		SessionID:          "rag_task_memory",
+		Input:              "Что мы уже зафиксировали для этой цели?",
+		ActionKind:         ActionAnswerQuestion,
+		RenderOnly:         true,
+		SkipSemanticIntent: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(rendered.RenderedPrompt, `"task_memory"`) || !strings.Contains(rendered.RenderedPrompt, "Day 25 RAG task memory") {
+		t.Fatalf("task memory missing from next prompt:\n%s", rendered.RenderedPrompt)
+	}
+}
+
+type taskAwarePromptBuilder struct {
+	base PromptBuilder
+}
+
+func (b taskAwarePromptBuilder) Build(input PromptBuildInput) ([]app.ChatMessage, error) {
+	msgs, err := b.base.Build(input)
+	if err != nil {
+		return nil, err
+	}
+	if input.Task == nil {
+		return msgs, nil
+	}
+	taskBlock, err := tasks.Render(*input.Task)
+	if err != nil {
+		return nil, err
+	}
+	insert := len(msgs)
+	if insert > 0 && msgs[insert-1].Role == app.RoleUser {
+		insert--
+	}
+	taskMsg := app.ChatMessage{Role: app.RoleUser, Content: taskBlock}
+	msgs = append(msgs, app.ChatMessage{})
+	copy(msgs[insert+1:], msgs[insert:])
+	msgs[insert] = taskMsg
+	return msgs, nil
 }
 
 func TestProcessControllerRAGGroundingFailCloses(t *testing.T) {
@@ -1174,6 +1271,138 @@ func TestProcessControllerFakeSemanticValidatorDefaultsAreDeterministic(t *testi
 	}
 	if res.Answer != "Safe explanation" || validatorCalls(fake.SnapshotCalls()) != 2 {
 		t.Fatalf("fake semantic defaults failed: answer=%q calls=%+v", res.Answer, fake.SnapshotCalls())
+	}
+}
+
+func TestProcessControllerInvalidSemanticIntentFallsBackToDeterministicAction(t *testing.T) {
+	ctx := context.Background()
+	ctrl, fake, _ := newTestController(t)
+	ctrl.SemanticValidator = NewSemanticValidator(fake, "fake/model")
+	fake.ChatResponse = "Safe explanation"
+	fake.ValidatorResponses = []string{
+		`{"action_kind":"invalid_action","transition_signal":"none","confidence":0.9,"reason":"bad schema"}`,
+		`{"verdict":"pass","findings":[]}`,
+	}
+	res, err := ctrl.RunExchange(ctx, ExchangeInput{SessionID: "semantic_intent_fallback", Input: "Explain MVP"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Answer != "Safe explanation" || !strings.Contains(strings.Join(res.Warnings, "\n"), "semantic intent skipped: semantic_intent_invalid") {
+		t.Fatalf("semantic intent fallback failed: res=%+v calls=%+v", res, fake.SnapshotCalls())
+	}
+	if chatCalls(fake.SnapshotCalls()) != 1 || validatorCalls(fake.SnapshotCalls()) != 2 {
+		t.Fatalf("want semantic intent, chat, and output validation calls: %+v", fake.SnapshotCalls())
+	}
+}
+
+func TestProcessControllerInvalidSemanticInvariantsFallBackToDeterministicChecks(t *testing.T) {
+	ctx := context.Background()
+	ctrl, fake, dir := newTestController(t)
+	ctrl.InvariantValidator = NewSemanticValidator(fake, "fake/model")
+	fake.ChatResponse = "Safe explanation"
+	fake.ValidatorResponses = []string{
+		`{"violations":[{"invariant_id":"process.app_owns_state","severity":"block","problem":"bad","evidence":"missing evidence"}],"extra":"ignored"}`,
+		`not json`,
+	}
+	res, err := ctrl.RunExchange(ctx, ExchangeInput{SessionID: "semantic_invariant_fallback", Input: "Explain MVP"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Answer != "Safe explanation" {
+		t.Fatalf("unexpected answer: %+v", res)
+	}
+	events, err := NewAuditStore(dir).Latest(20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sessionEvents := make([]ProcessAuditEvent, 0, len(events))
+	for _, event := range events {
+		if event.SessionID == "semantic_invariant_fallback" {
+			sessionEvents = append(sessionEvents, event)
+		}
+	}
+	if auditDecisionCount(sessionEvents, "semantic_invariants_skipped") == 0 {
+		t.Fatalf("missing semantic invariant fallback audit: %+v", events)
+	}
+}
+
+func TestProcessControllerReadOnlyQuestionSkipsSemanticInputInvariants(t *testing.T) {
+	ctx := context.Background()
+	ctrl, fake, _ := newTestController(t)
+	ctrl.InvariantValidator = NewSemanticValidator(fake, "fake/model")
+	ctrl.SemanticValidator = NewSemanticValidator(fake, "fake/model")
+	fake.ChatResponse = "Safe explanation"
+	fake.ValidatorResponses = []string{
+		`{"action_kind":"answer_question","transition_signal":"none","confidence":0.9,"reason":"read only"}`,
+		`{"verdict":"pass","findings":[]}`,
+	}
+	res, err := ctrl.RunExchange(ctx, ExchangeInput{SessionID: "readonly_semantic_invariants", Input: "Чем /rag index отличается от /rag setup?"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Answer != "Safe explanation" {
+		t.Fatalf("unexpected answer: %+v", res)
+	}
+	for _, call := range fake.SnapshotCalls() {
+		var prompt strings.Builder
+		for _, msg := range call.Messages {
+			prompt.WriteString(msg.Content)
+			prompt.WriteByte('\n')
+		}
+		if strings.Contains(prompt.String(), `"direction":"input"`) && strings.Contains(prompt.String(), `"invariants"`) && strings.Contains(prompt.String(), "process.app_owns_state") {
+			t.Fatalf("read-only input should not call semantic invariant validator: %+v", fake.SnapshotCalls())
+		}
+	}
+}
+
+func TestExplicitTaskMemoryStatementSkipsSemanticInputInvariants(t *testing.T) {
+	ctx := context.Background()
+	ctrl, fake, _ := newTestController(t)
+	ctrl.InvariantValidator = NewSemanticValidator(fake, "fake/model")
+	fake.ValidatorResponse = `{"violations":[{"invariant_id":"memory.no_silent_long","severity":"block","problem":"long memory update","evidence":"Зафиксируй термин"}]}`
+
+	violations, err := ctrl.checkInvariantPolicy(ctx, "s1", "input", "Зафиксируй термин: Источники означают source, path, section, chunk_id и score.", nil, app.StagePlanning, ActionAnswerQuestion, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(violations) != 0 {
+		t.Fatalf("explicit task memory statement should not hit semantic long-memory invariant: %+v", violations)
+	}
+	if validatorCalls(fake.SnapshotCalls()) != 0 {
+		t.Fatalf("semantic invariant validator should be skipped for task memory statements: %+v", fake.SnapshotCalls())
+	}
+}
+
+func TestExplicitTaskMemoryFromUserInput(t *testing.T) {
+	goal := explicitTaskMemoryFromUserInput("Цель второго сценария: проверить weak context")
+	if goal.Goal != "проверить weak context" {
+		t.Fatalf("bad goal extraction: %+v", goal)
+	}
+	constraint := explicitTaskMemoryFromUserInput("Ограничение: не выдумывай источники")
+	if len(constraint.Constraints) != 1 || constraint.Constraints[0] != "не выдумывай источники" {
+		t.Fatalf("bad constraint extraction: %+v", constraint)
+	}
+	term := explicitTaskMemoryFromUserInput("Зафиксируй термин: Источники означают source/path/chunk_id")
+	if len(term.Terms) != 1 || term.Terms[0] != "Источники означают source/path/chunk_id" {
+		t.Fatalf("bad term extraction: %+v", term)
+	}
+}
+
+func TestProcessControllerAnswerQuestionSkipsBrokenSemanticOutputValidator(t *testing.T) {
+	ctx := context.Background()
+	ctrl, fake, _ := newTestController(t)
+	ctrl.SemanticValidator = NewSemanticValidator(fake, "fake/model")
+	fake.ChatResponse = "Safe explanation"
+	fake.ValidatorResponses = []string{
+		`{"action_kind":"answer_question","transition_signal":"none","confidence":0.9,"reason":"answer"}`,
+		`{"verdict":"maybe","findings":[]}`,
+	}
+	res, err := ctrl.RunExchange(ctx, ExchangeInput{SessionID: "semantic_output_fallback", Input: "Explain MVP"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Answer != "Safe explanation" || !strings.Contains(strings.Join(res.Warnings, "\n"), "semantic validation skipped: semantic_validator_invalid") {
+		t.Fatalf("semantic output fallback failed: res=%+v calls=%+v", res, fake.SnapshotCalls())
 	}
 }
 
@@ -1849,7 +2078,11 @@ func TestGuardUnsignaledSemanticTransitionBlocksPlanningTransition(t *testing.T)
 }
 
 func TestConstrainSemanticActionMapsExecutionReviewIntent(t *testing.T) {
-	got := constrainSemanticActionToContext(app.StageExecution, ActionExecutePlanStep, ActionReviewOutput)
+	got := constrainSemanticActionToContext(app.StagePlanning, ActionAnswerQuestion, ActionPlanTask)
+	if got != ActionAnswerQuestion {
+		t.Fatalf("ordinary planning-stage question must not be upgraded to plan_task, got %s", got)
+	}
+	got = constrainSemanticActionToContext(app.StageExecution, ActionExecutePlanStep, ActionReviewOutput)
 	if got != ActionSummarizeExecution {
 		t.Fatalf("want summarize_execution, got %s", got)
 	}

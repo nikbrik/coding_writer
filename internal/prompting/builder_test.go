@@ -112,6 +112,34 @@ func TestPromptBuilderIncludesRAGContextBeforeMemory(t *testing.T) {
 	}
 }
 
+func TestPromptBuilderIncludesTaskMemoryInTaskContext(t *testing.T) {
+	profile := profiles.DefaultProfiles(time.Now().UTC())[0]
+	task := app.TaskState{
+		ID:             "task_day25",
+		Title:          "Day 25",
+		Stage:          app.StagePlanning,
+		Status:         app.TaskStatusActive,
+		ExpectedAction: app.ExpectedUserInput,
+		Objective:      "RAG chat",
+		TaskMemory: &app.TaskMemoryState{
+			Goal:           "не потерять цель длинного RAG диалога",
+			Clarifications: []string{"проверка через реальные модели и TUI"},
+			Constraints:    []string{"каждый ответ содержит источники"},
+			Terms:          []string{"weak context = нет подтверждающих chunks выше min_score"},
+		},
+	}
+	messages, err := NewBuilder().Build(BuildInput{Profile: profile, Task: &task, Query: "что уже зафиксировано?"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rendered := RenderMessages(messages)
+	for _, want := range []string{`id="task.current"`, `"task_memory"`, "не потерять цель длинного RAG диалога", "реальные модели и TUI", "каждый ответ содержит источники", "weak context"} {
+		if !strings.Contains(rendered, want) {
+			t.Fatalf("task memory prompt missing %q:\n%s", want, rendered)
+		}
+	}
+}
+
 func TestPromptBuilderNilFactoryUsesDefault(t *testing.T) {
 	profile := profiles.DefaultProfiles(time.Now().UTC())[0]
 	b := &Builder{}

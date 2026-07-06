@@ -59,3 +59,21 @@ func TestConfigRejectsInsecureBaseURL(t *testing.T) {
 		t.Fatalf("want invalid_base_url, got %v", err)
 	}
 }
+
+func TestConfigAllowsLoopbackHTTPBaseURLOnlyWithOneShotTrust(t *testing.T) {
+	dir := t.TempDir()
+	mgr := NewConfigManager(dir)
+	if _, err := mgr.LoadEffective(ConfigOptions{OpenRouterBaseURL: "http://127.0.0.1:11434/v1"}); err == nil || !strings.Contains(err.Error(), "invalid_base_url") {
+		t.Fatalf("want invalid_base_url without trust, got %v", err)
+	}
+	cfg, err := mgr.LoadEffective(ConfigOptions{OpenRouterBaseURL: "http://127.0.0.1:11434/v1", TrustOpenRouterBaseURL: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.OpenRouterBaseURL != "http://127.0.0.1:11434/v1" {
+		t.Fatalf("bad base URL: %+v", cfg)
+	}
+	if err := mgr.Save(AppConfig{StorageDir: dir, OpenRouterBaseURL: "http://127.0.0.1:11434/v1"}); err == nil || !strings.Contains(err.Error(), "invalid_base_url") {
+		t.Fatalf("want persisted loopback http rejected, got %v", err)
+	}
+}
