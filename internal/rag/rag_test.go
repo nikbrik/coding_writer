@@ -18,6 +18,7 @@ func TestScanWorkspaceIgnoresUnsafeAndFindsDocsCode(t *testing.T) {
 	root := t.TempDir()
 	writeFile(t, root, "README.md", "# Title\nhello world")
 	writeFile(t, root, "internal/app.go", "package internal\n\nfunc Run() {}\n")
+	writeFile(t, root, "VERSION", "0.15.1\n")
 	writeFile(t, root, ".git/config", "secret")
 	writeFile(t, root, ".codingwriter/rag/index.jsonl", "ignore")
 	writeFile(t, root, ".tmp/go-cache/cache.json", `{"ignore":true}`)
@@ -27,11 +28,14 @@ func TestScanWorkspaceIgnoresUnsafeAndFindsDocsCode(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(docs) != 2 {
-		t.Fatalf("expected 2 docs, got %d: %#v ignored=%v", len(docs), docs, ignored)
+	if len(docs) != 3 {
+		t.Fatalf("expected 3 docs, got %d: %#v ignored=%v", len(docs), docs, ignored)
 	}
 	paths := []string{docs[0].Path, docs[1].Path}
-	if !contains(paths, "README.md") || !contains(paths, "internal/app.go") {
+	for _, doc := range docs[2:] {
+		paths = append(paths, doc.Path)
+	}
+	if !contains(paths, "README.md") || !contains(paths, "internal/app.go") || !contains(paths, "VERSION") {
 		t.Fatalf("missing expected paths: %v", paths)
 	}
 }
@@ -329,6 +333,9 @@ func TestEmbedChunksBatchesLargeChunkSets(t *testing.T) {
 	for i := 0; i < embeddingBatchSize+3; i++ {
 		chunks = append(chunks, Chunk{
 			ChunkID:       "chunk_" + strconv.Itoa(i),
+			Path:          "VERSION",
+			Title:         "VERSION",
+			Section:       "VERSION",
 			Text:          "chunk text " + strconv.Itoa(i),
 			ContentSHA256: "sum_" + strconv.Itoa(i),
 		})
@@ -346,6 +353,9 @@ func TestEmbedChunksBatchesLargeChunkSets(t *testing.T) {
 	}
 	if embedder.calls[0] != embeddingBatchSize || embedder.calls[1] != 3 {
 		t.Fatalf("unexpected batch sizes: %v", embedder.calls)
+	}
+	if len(embedder.texts) == 0 || !strings.Contains(embedder.texts[0], "path: VERSION\ntitle: VERSION\nsection: VERSION") {
+		t.Fatalf("embedding input must include chunk metadata: %#v", embedder.texts)
 	}
 	for i, emb := range embeddings {
 		if emb.ChunkID != chunks[i].ChunkID || emb.Model != "test/bge-m3" || emb.Provider != "test" {
@@ -378,6 +388,44 @@ func TestStoreIsStaleWhenIndexedFileDeleted(t *testing.T) {
 	stale, reason := (Store{Root: storageRoot}).IsStale(workspace)
 	if !stale || !strings.Contains(reason, "workspace files changed") {
 		t.Fatalf("deleted indexed file should make index stale: stale=%v reason=%q", stale, reason)
+	}
+}
+
+func TestStoreIsStaleWhenIndexFormatChanges(t *testing.T) {
+	root := t.TempDir()
+	storageRoot := filepath.Join(root, "storage")
+	workspace := filepath.Join(root, "workspace")
+	writeFile(t, workspace, "VERSION", "0.15.1\n")
+
+	if _, err := BuildIndex(context.Background(), IndexOptions{
+		WorkspaceRoot: workspace,
+		StorageRoot:   storageRoot,
+		Model:         "fake/bge-m3",
+		Provider:      "fake",
+		Now:           time.Date(2026, 7, 11, 12, 0, 0, 0, time.UTC),
+	}, FakeEmbedder{ModelID: "fake/bge-m3", Dim: 8}); err != nil {
+		t.Fatal(err)
+	}
+	store := Store{Root: storageRoot}
+	manifest, err := store.LoadManifest(workspace)
+	if err != nil {
+		t.Fatal(err)
+	}
+	manifest.Version = CurrentIndexVersion - 1
+	dir, err := store.IndexDir(workspace)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := json.Marshal(manifest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "manifest.json"), data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	stale, reason := store.IsStale(workspace)
+	if !stale || !strings.Contains(reason, "index format changed") {
+		t.Fatalf("old index format should require reindex: stale=%v reason=%q", stale, reason)
 	}
 }
 
@@ -420,6 +468,7 @@ func sections(chunks []Chunk) []string {
 
 type batchRecordingEmbedder struct {
 	calls []int
+	texts []string
 }
 
 func (e *batchRecordingEmbedder) Model() string    { return "test/bge-m3" }
@@ -427,6 +476,7 @@ func (e *batchRecordingEmbedder) Provider() string { return "test" }
 
 func (e *batchRecordingEmbedder) Embed(ctx context.Context, texts []string) ([][]float64, error) {
 	e.calls = append(e.calls, len(texts))
+	e.texts = append(e.texts, texts...)
 	out := make([][]float64, 0, len(texts))
 	for i := range texts {
 		out = append(out, []float64{float64(i + 1), 1})

@@ -17,6 +17,11 @@ type RAGAnswerSections struct {
 	Quotes  []RAGAnswerQuote
 }
 
+type RAGAnswerDraft struct {
+	Answer       string   `json:"answer"`
+	UsedChunkIDs []string `json:"used_chunk_ids"`
+}
+
 type RAGAnswerSource struct {
 	Source   string  `json:"source"`
 	Path     string  `json:"path"`
@@ -32,6 +37,62 @@ type RAGAnswerQuote struct {
 	ChunkID string `json:"chunk_id"`
 	Quote   string `json:"quote"`
 	Raw     string `json:"raw"`
+}
+
+func RenderRAGAnswerDraft(raw string, ctx app.RAGContext) (string, *RAGAnswerDraft, []string) {
+	cleaned := stripMarkdownFences(raw)
+	if cleaned == "" {
+		return "", nil, []string{"rag_draft:empty_json"}
+	}
+	var draft RAGAnswerDraft
+	if err := decodeStrict(cleaned, &draft); err != nil {
+		return "", nil, []string{"rag_draft:invalid_json: " + err.Error()}
+	}
+	draft.Answer = strings.TrimSpace(draft.Answer)
+	if draft.Answer == "" {
+		return "", &draft, []string{"rag_draft:missing_answer"}
+	}
+	if len(draft.UsedChunkIDs) == 0 {
+		return "", &draft, []string{"rag_draft:no_used_chunks"}
+	}
+	if len(draft.UsedChunkIDs) > 3 {
+		return "", &draft, []string{"rag_draft:too_many_used_chunks"}
+	}
+	chunks := make(map[string]app.RAGChunk, len(ctx.Chunks))
+	for _, chunk := range ctx.Chunks {
+		chunks[chunk.ChunkID] = chunk
+	}
+	seen := make(map[string]bool, len(draft.UsedChunkIDs))
+	selected := make([]app.RAGChunk, 0, len(draft.UsedChunkIDs))
+	errs := []string{}
+	for i, id := range draft.UsedChunkIDs {
+		id = strings.TrimSpace(id)
+		draft.UsedChunkIDs[i] = id
+		if id == "" {
+			errs = append(errs, "rag_draft:empty_chunk_id")
+			continue
+		}
+		if seen[id] {
+			errs = append(errs, "rag_draft:duplicate_chunk_id")
+			continue
+		}
+		seen[id] = true
+		chunk, ok := chunks[id]
+		if !ok {
+			errs = append(errs, "rag_draft:unknown_chunk_id")
+			continue
+		}
+		selected = append(selected, chunk)
+	}
+	if len(errs) > 0 {
+		return "", &draft, filterEmpty(errs)
+	}
+	sourceLines, quoteLines := canonicalRAGCitationLinesForChunks(selected)
+	if len(sourceLines) != len(selected) || len(quoteLines) != len(selected) {
+		return "", &draft, []string{"rag_draft:unrenderable_chunk"}
+	}
+	rendered := "## Ответ\n" + draft.Answer + "\n\n## Источники\n" + strings.Join(sourceLines, "\n") + "\n\n## Цитаты\n" + strings.Join(quoteLines, "\n")
+	return rendered, &draft, nil
 }
 
 func ParseRAGAnswerSections(raw string) (RAGAnswerSections, []string) {
@@ -219,9 +280,13 @@ func canonicalRAGCitationLines(ctx app.RAGContext) ([]string, []string) {
 	if limit > 3 {
 		limit = 3
 	}
-	sourceLines := make([]string, 0, limit)
-	quoteLines := make([]string, 0, limit)
-	for _, chunk := range ctx.Chunks[:limit] {
+	return canonicalRAGCitationLinesForChunks(ctx.Chunks[:limit])
+}
+
+func canonicalRAGCitationLinesForChunks(chunks []app.RAGChunk) ([]string, []string) {
+	sourceLines := make([]string, 0, len(chunks))
+	quoteLines := make([]string, 0, len(chunks))
+	for _, chunk := range chunks {
 		quote := canonicalRAGQuote(chunk.Text)
 		if chunk.Source == "" || chunk.Path == "" || chunk.Section == "" || chunk.ChunkID == "" || quote == "" {
 			continue

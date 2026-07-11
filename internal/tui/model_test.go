@@ -18,19 +18,21 @@ import (
 )
 
 type fakeBackend struct {
-	config     app.AppConfig
-	build      BuildInfo
-	task       *app.TaskState
-	proposal   *app.MemoryProposal
-	transcript []TranscriptEntry
-	audit      []process.ProcessAuditEvent
-	auditCalls int
-	responses  []ChatResponse
-	requests   []ChatRequest
-	applied    []MemoryApplyRequest
-	ragActions []RAGPendingAction
-	models     []string
-	badModels  map[string]bool
+	config           app.AppConfig
+	build            BuildInfo
+	task             *app.TaskState
+	proposal         *app.MemoryProposal
+	transcript       []TranscriptEntry
+	audit            []process.ProcessAuditEvent
+	auditCalls       int
+	responses        []ChatResponse
+	streamChunks     []string
+	reasoningUpdates []string
+	requests         []ChatRequest
+	applied          []MemoryApplyRequest
+	ragActions       []RAGPendingAction
+	models           []string
+	badModels        map[string]bool
 }
 
 func (f *fakeBackend) Config() app.AppConfig { return f.config }
@@ -169,12 +171,130 @@ func (f *fakeBackend) CreateProfile(ctx context.Context, profileID, currentSessi
 }
 func (f *fakeBackend) Exchange(ctx context.Context, req ChatRequest) (ChatResponse, error) {
 	f.requests = append(f.requests, req)
+	for _, delta := range f.reasoningUpdates {
+		if req.OnReasoning != nil {
+			req.OnReasoning(delta)
+		}
+	}
+	for _, chunk := range f.streamChunks {
+		if req.OnDelta != nil {
+			req.OnDelta(chunk)
+		}
+	}
 	if len(f.responses) == 0 {
 		return ChatResponse{}, errors.New("missing fake response")
 	}
 	resp := f.responses[0]
 	f.responses = f.responses[1:]
 	return resp, nil
+}
+
+func TestRunExchangeStreamsPartialAnswerIntoTimeline(t *testing.T) {
+	fake := &fakeBackend{
+		responses:        []ChatResponse{{Answer: "Привет"}},
+		reasoningUpdates: []string{"Thinking", " about the answer"},
+		streamChunks:     []string{"При", "вет"},
+	}
+	m := NewModel(context.Background(), fake)
+	m.busy = true
+	m.busyLabel = "LLM отвечает"
+
+	cmd := m.runExchange("hello")
+	reasoning := messageFromCmd[streamReasoningMsg](t, cmd)
+	next, cmd := m.Update(reasoning)
+	m = next.(Model)
+	if m.streamingReasoning != "Thinking" || !strings.Contains(m.View(), "Thinking") {
+		t.Fatalf("reasoning output not rendered: %q\n%s", m.streamingReasoning, m.View())
+	}
+	reasoning = messageFromCmd[streamReasoningMsg](t, cmd)
+	next, cmd = m.Update(reasoning)
+	m = next.(Model)
+	if m.streamingReasoning != "Thinking about the answer" || !strings.Contains(m.View(), "Thinking about the answer") {
+		t.Fatalf("reasoning stream not accumulated: %q", m.streamingReasoning)
+	}
+
+	first := messageFromCmd[streamDeltaMsg](t, cmd)
+	next, cmd = m.Update(first)
+	m = next.(Model)
+	if m.streamingReasoning != "" || strings.Contains(m.View(), "Thinking about the answer") {
+		t.Fatalf("reasoning should disappear when answer starts: %q\n%s", m.streamingReasoning, m.View())
+	}
+	if m.streamingAnswer != "При" || !strings.Contains(m.View(), "При") {
+		t.Fatalf("first stream delta not rendered: %q\n%s", m.streamingAnswer, m.View())
+	}
+
+	second := messageFromCmd[streamDeltaMsg](t, cmd)
+	next, cmd = m.Update(second)
+	m = next.(Model)
+	if m.streamingAnswer != "Привет" || !strings.Contains(m.View(), "Привет") {
+		t.Fatalf("second stream delta not rendered: %q\n%s", m.streamingAnswer, m.View())
+	}
+
+	finished := messageFromCmd[exchangeFinishedMsg](t, cmd)
+	next, _ = m.Update(finished)
+	m = next.(Model)
+	if m.busy || m.streamingAnswer != "" || m.streamingReasoning != "" {
+		t.Fatalf("stream not finalized: busy=%v partial=%q reasoning=%q", m.busy, m.streamingAnswer, m.streamingReasoning)
+	}
+	if !strings.Contains(m.View(), "Привет") {
+		t.Fatalf("final answer missing after stream completion:\n%s", m.View())
+	}
+}
+
+func TestTransientModelCallOutputClearsOnDone(t *testing.T) {
+	m := NewModel(context.Background(), &fakeBackend{})
+	m.busy = true
+	events := make(chan tea.Msg)
+
+	next, _ := m.Update(streamCallStartedMsg{purpose: "validator", events: events})
+	m = next.(Model)
+	next, _ = m.Update(streamReasoningMsg{delta: "temporary reasoning", events: events})
+	m = next.(Model)
+	if !strings.Contains(m.View(), "temporary reasoning") {
+		t.Fatalf("transient model output missing:\n%s", m.View())
+	}
+
+	next, _ = m.Update(streamCallDoneMsg{purpose: "validator", events: events})
+	m = next.(Model)
+	if m.streamingReasoning != "" || m.streamingAnswer != "" || strings.Contains(m.View(), "temporary reasoning") {
+		t.Fatalf("transient output was not cleared:\n%s", m.View())
+	}
+}
+
+func TestExchangeFinishedShowsResponseDuration(t *testing.T) {
+	m := NewModel(context.Background(), &fakeBackend{})
+	m.responseStartedAt = time.Now().Add(-1500 * time.Millisecond)
+
+	next, _ := m.Update(exchangeFinishedMsg{resp: ChatResponse{OK: true, Answer: "готово"}})
+	m = next.(Model)
+
+	found := false
+	for _, event := range m.events {
+		if event.Kind == "assistant" && strings.HasPrefix(event.Title, "assistant answer · ") {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("assistant response duration missing: %#v", m.events)
+	}
+	if !m.responseStartedAt.IsZero() {
+		t.Fatal("response timer must reset after final response")
+	}
+}
+
+func TestFormatResponseDuration(t *testing.T) {
+	for _, test := range []struct {
+		duration time.Duration
+		want     string
+	}{
+		{duration: 42 * time.Millisecond, want: "42ms"},
+		{duration: 1500 * time.Millisecond, want: "1.5s"},
+	} {
+		if got := formatResponseDuration(test.duration); got != test.want {
+			t.Fatalf("formatResponseDuration(%s)=%q, want %q", test.duration, got, test.want)
+		}
+	}
 }
 
 func TestRunExchangeUsesBestEffortMemoryProposal(t *testing.T) {
@@ -205,6 +325,16 @@ func (f *fakeBackend) Slash(ctx context.Context, sessionID, line string) (SlashR
 		return SlashResponse{Picker: &PickerPayload{Kind: "tasks", Tasks: []TaskSummary{{ID: "task_one", Title: "one", Stage: app.StagePlanning, Status: app.TaskStatusActive}}}}, nil
 	case "/profile":
 		return SlashResponse{Picker: &PickerPayload{Kind: "profiles", Profiles: []ProfileSummary{{ID: "student", DisplayName: "Student", Active: true}}}}, nil
+	case "/provider":
+		return SlashResponse{ActiveConfig: &f.config, Picker: &PickerPayload{Kind: "providers", Providers: []ProviderSummary{
+			{ID: "openrouter", Label: "OpenRouter", APIKeyEnv: "OPENROUTER_API_KEY", BaseURL: "https://openrouter.ai/api/v1", Detail: "cloud", Active: f.config.ActiveProviderID == "openrouter"},
+			{ID: "ollama", Label: "Ollama", BaseURL: "http://127.0.0.1:11434/v1", Detail: "local", Local: true, Active: f.config.ActiveProviderID == "ollama"},
+		}}}, nil
+	case "/provider ollama":
+		f.config.ActiveProviderID = "ollama"
+		f.config.ActiveModel = "qwen3.5:9b"
+		f.config.MemoryModel = "qwen3.5:9b"
+		return SlashResponse{ActiveConfig: &f.config, Output: "active provider: ollama"}, nil
 	}
 	return SlashResponse{Output: "ok"}, nil
 }
@@ -478,6 +608,35 @@ func TestExchangeShowsMCPToolEvents(t *testing.T) {
 	for _, want := range []string{"MCP tool call", "MCP tool result", "github_api__github_repo_info", "Repository summary ready."} {
 		if !strings.Contains(view, want) {
 			t.Fatalf("timeline missing %q:\n%s", want, view)
+		}
+	}
+}
+
+func TestExchangeShowsProviderToolAndPerLLMTimings(t *testing.T) {
+	success := true
+	m := NewModel(context.Background(), &fakeBackend{})
+	m.applyResponse(ChatResponse{
+		OK: true, Answer: "Текущая модель подтверждена.",
+		AuditEvents: []process.ProcessAuditEvent{
+			{Decision: "llm_call", LLMOrdinal: 1, LLMPurpose: "router", LLMAttempt: 1, LLMDurationMS: 1200, LLMSuccess: &success, Model: "qwen3.5:9b"},
+			{Decision: "tool_call", Reason: "ordinal=1 name=cw__provider_info status=requested"},
+			{Decision: "llm_call", LLMOrdinal: 2, LLMPurpose: "chat", LLMAttempt: 1, LLMDurationMS: 2300, LLMSuccess: &success, Model: "qwen3.5:9b"},
+			{Decision: "tool_result", Reason: "ordinal=1 name=cw__provider_info status=ok facts=2 unsupported=0 errors=0"},
+			{Decision: "llm_call", LLMOrdinal: 3, LLMPurpose: "chat", LLMAttempt: 1, LLMDurationMS: 3400, LLMSuccess: &success, Model: "qwen3.5:9b"},
+		},
+	}, 7*time.Second)
+
+	var rendered strings.Builder
+	for _, event := range m.events {
+		rendered.WriteString(event.Title)
+		rendered.WriteByte('\n')
+		rendered.WriteString(event.Summary)
+		rendered.WriteByte('\n')
+	}
+	view := rendered.String()
+	for _, want := range []string{"Tool call", "Tool result", "cw__provider_info", "LLM router · 1.2s", "LLM chat · 2.3s", "LLM chat · 3.4s", "5 turn audit events; llm_calls=3"} {
+		if !strings.Contains(view, want) {
+			t.Fatalf("provider evidence timeline missing %q:\n%s", want, view)
 		}
 	}
 }
@@ -876,7 +1035,7 @@ func TestSlashCommandsShowWhileTypingSlash(t *testing.T) {
 	next, _ := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("/")})
 	m = next.(Model)
 	view := m.View()
-	for _, want := range []string{"Slash commands", "/new", "/resume", "/profile", "/model", "/rag setup", "/process audit", "/exit"} {
+	for _, want := range []string{"Slash commands", "/new", "/resume", "/profile", "/provider", "/model", "/rag setup", "/process audit", "/exit"} {
 		if !strings.Contains(view, want) {
 			t.Fatalf("slash help missing %q:\n%s", want, view)
 		}
@@ -1083,6 +1242,15 @@ func TestModelPickerInvalidSelectionDoesNotMutateConfig(t *testing.T) {
 	}
 }
 
+func TestModelProviderLabelsOllamaTag(t *testing.T) {
+	if got := modelProvider("qwen3.5:9b"); got != "ollama" {
+		t.Fatalf("want ollama provider label, got %q", got)
+	}
+	if got := modelProvider("openai/gpt-4.1-mini"); got != "openai" {
+		t.Fatalf("want openai provider label, got %q", got)
+	}
+}
+
 func TestModelPickerScrollsLongCatalog(t *testing.T) {
 	models := []string{"openai/gpt-4.1-mini"}
 	for i := 0; i < 40; i++ {
@@ -1143,23 +1311,23 @@ func TestTimelineScrollsAndKeepsManualPosition(t *testing.T) {
 	}
 }
 
-func TestTUIMouseEnabledDefaultsOnWithExplicitOptOut(t *testing.T) {
+func TestTUIMouseEnabledDefaultsOffWithExplicitOptIn(t *testing.T) {
 	t.Setenv("CODINGWRITER_TUI_MOUSE", "")
-	if !tuiMouseEnabled() {
-		t.Fatal("mouse wheel support should be enabled by default")
+	if tuiMouseEnabled() {
+		t.Fatal("mouse tracking should be disabled by default so terminal selection and copy work")
 	}
 
-	for _, value := range []string{"0", "false", "no", "off"} {
+	for _, value := range []string{"0", "false", "no", "off", "unexpected"} {
 		t.Setenv("CODINGWRITER_TUI_MOUSE", value)
 		if tuiMouseEnabled() {
-			t.Fatalf("mouse wheel support should be disabled for %q", value)
+			t.Fatalf("mouse tracking should be disabled for %q", value)
 		}
 	}
 
-	for _, value := range []string{"1", "true", "yes", "on", "unexpected"} {
+	for _, value := range []string{"1", "true", "yes", "on"} {
 		t.Setenv("CODINGWRITER_TUI_MOUSE", value)
 		if !tuiMouseEnabled() {
-			t.Fatalf("mouse wheel support should be enabled for %q", value)
+			t.Fatalf("mouse tracking should be enabled for %q", value)
 		}
 	}
 }
@@ -1260,6 +1428,32 @@ func TestWideSidebarKeyboardScrollsWhenInfoPaneActive(t *testing.T) {
 	m = next.(Model)
 	if m.sidebar.YOffset != 0 {
 		t.Fatalf("home did not move sidebar to top: offset=%d", m.sidebar.YOffset)
+	}
+}
+
+func TestKeyboardScrollWorksWhileModelBusy(t *testing.T) {
+	m := NewModel(context.Background(), &fakeBackend{})
+	m.width = 100
+	m.height = 10
+	m.resize()
+	for i := 0; i < 40; i++ {
+		m.appendEvent("audit", app.StagePlanning, fmt.Sprintf("event-%02d", i), strings.Repeat("details ", 3), "info")
+	}
+	m.updateViewport()
+	m.timeline.GotoTop()
+	m.busy = true
+	before := m.timeline.YOffset
+
+	next, _ := m.Update(tea.KeyMsg{Type: tea.KeyPgDown})
+	m = next.(Model)
+	if m.timeline.YOffset <= before {
+		t.Fatalf("pgdown ignored while busy: before=%d after=%d", before, m.timeline.YOffset)
+	}
+
+	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyPgUp})
+	m = next.(Model)
+	if m.timeline.YOffset >= before+1 {
+		t.Fatalf("pgup did not scroll back while busy: before=%d after=%d", before, m.timeline.YOffset)
 	}
 }
 
@@ -1603,6 +1797,62 @@ func TestInputShowsDay20DemoPromptWithoutClipping(t *testing.T) {
 	}
 }
 
+func TestPastedMultilineInputDoesNotSubmitUntilNormalEnter(t *testing.T) {
+	fake := &fakeBackend{responses: []ChatResponse{{Answer: "ok"}}}
+	m := NewModel(context.Background(), fake)
+	next, cmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("first line\nsecond line"), Paste: true})
+	m = next.(Model)
+	if len(fake.requests) != 0 {
+		t.Fatalf("paste submitted exchange early: %+v", fake.requests)
+	}
+	if m.busy {
+		t.Fatal("paste should not mark TUI busy")
+	}
+	_ = cmd
+	if got := m.input.Value(); got != "first line\nsecond line" {
+		t.Fatalf("pasted text not preserved: %q", got)
+	}
+	next, _ = m.Update(pasteGuardClearedMsg{})
+	m = next.(Model)
+	next, cmd = m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	m = next.(Model)
+	if cmd == nil {
+		t.Fatal("normal enter should submit pasted text")
+	}
+	msg := messageFromCmd[exchangeFinishedMsg](t, cmd)
+	if msg.input != "first line\nsecond line" {
+		t.Fatalf("submitted text changed: %q", msg.input)
+	}
+}
+
+func TestFastNonBracketedPasteEnterBecomesNewline(t *testing.T) {
+	fake := &fakeBackend{responses: []ChatResponse{{Answer: "ok"}}}
+	m := NewModel(context.Background(), fake)
+	next, _ := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("first line")})
+	m = next.(Model)
+	next, cmd := m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	m = next.(Model)
+	if len(fake.requests) != 0 || m.busy || cmd != nil {
+		t.Fatalf("fast paste enter submitted early: busy=%v cmd=%v requests=%+v", m.busy, cmd, fake.requests)
+	}
+	if got := m.input.Value(); got != "first line\n" {
+		t.Fatalf("fast paste enter did not become newline: %q", got)
+	}
+	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("second line")})
+	m = next.(Model)
+	next, _ = m.Update(pasteGuardClearedMsg{})
+	m = next.(Model)
+	next, cmd = m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	m = next.(Model)
+	if cmd == nil {
+		t.Fatal("enter after paste guard clears should submit")
+	}
+	msg := messageFromCmd[exchangeFinishedMsg](t, cmd)
+	if msg.input != "first line\nsecond line" {
+		t.Fatalf("submitted pasted text changed: %q", msg.input)
+	}
+}
+
 func TestContextPickersApplyTypedSlashTransitions(t *testing.T) {
 	fake := &fakeBackend{config: app.AppConfig{ActiveProfileID: "student"}}
 	m := NewModel(context.Background(), fake)
@@ -1644,6 +1894,37 @@ func TestContextPickersApplyTypedSlashTransitions(t *testing.T) {
 	m = next.(Model)
 	if m.task == nil || m.task.ID != "task_one" || m.task.LastSessionID != "session_old" {
 		t.Fatalf("task transition not applied: %+v", m.task)
+	}
+}
+
+func TestProviderPickerSelectsProviderFromTUI(t *testing.T) {
+	fake := &fakeBackend{config: app.AppConfig{ActiveProviderID: "openrouter", ActiveModel: "openai/gpt-4.1-mini"}}
+	m := NewModel(context.Background(), fake)
+	m.input.SetValue("/provider")
+	next, cmd := m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	m = next.(Model)
+	next, _ = m.Update(messageFromCmd[slashFinishedMsg](t, cmd))
+	m = next.(Model)
+	if m.contextPicker == nil || m.contextPicker.payload.Kind != "providers" {
+		t.Fatalf("provider picker missing: %#v", m.contextPicker)
+	}
+	view := m.View()
+	for _, want := range []string{"Select provider", "openrouter", "ollama", "http://127.0.0.1:11434/v1"} {
+		if !strings.Contains(view, want) {
+			t.Fatalf("provider picker missing %q:\n%s", want, view)
+		}
+	}
+	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyDown})
+	m = next.(Model)
+	next, cmd = m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	m = next.(Model)
+	if cmd == nil {
+		t.Fatal("provider select command missing")
+	}
+	next, _ = m.Update(messageFromCmd[slashFinishedMsg](t, cmd))
+	m = next.(Model)
+	if fake.config.ActiveProviderID != "ollama" || fake.config.ActiveModel != "qwen3.5:9b" {
+		t.Fatalf("provider not selected: %+v", fake.config)
 	}
 }
 
@@ -2086,6 +2367,23 @@ func TestStartupAuditCompactsLongHistory(t *testing.T) {
 	}
 	if m.events[0].Severity != "error" {
 		t.Fatalf("summary should inherit last rejected severity, got %q", m.events[0].Severity)
+	}
+}
+
+func TestTurnRouteTimelineAndLLMCallSummary(t *testing.T) {
+	events := []process.ProcessAuditEvent{
+		{Decision: "llm_call", LLMOrdinal: 1, LLMPurpose: "router"},
+		{Decision: "turn_route_accepted", Reason: "route=chat action=answer_question signal=none rag=false tools=0 memory=false"},
+		{Decision: "llm_call", LLMOrdinal: 2, LLMPurpose: "chat"},
+		{Decision: "accepted"},
+	}
+	var m Model
+	m.appendResponseRouteEvents(events)
+	if len(m.events) != 1 || m.events[0].Kind != "route" || !strings.Contains(m.events[0].Summary, "route=chat") {
+		t.Fatalf("missing compact route event: %+v", m.events)
+	}
+	if summary := startupAuditSummary(events, events[len(events)-1]); !strings.Contains(summary, "llm_calls=2") || strings.Contains(summary, "provider_call=") {
+		t.Fatalf("unexpected LLM call summary: %s", summary)
 	}
 }
 

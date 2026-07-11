@@ -20,7 +20,7 @@ func TestSemanticValidationPromptAllowsReadOnlyProcedures(t *testing.T) {
 
 func TestRAGGroundingPromptRequiresUnknownForUnmentionedSpecificEntity(t *testing.T) {
 	prompt := ragGroundingSystemPrompt()
-	for _, needle := range []string{"specific service", `exact phrase "не знаю"`, "generic related chunks", "specific unmentioned entity"} {
+	for _, needle := range []string{"specific service", `exact phrase "не знаю"`, "generic related chunks", "specific unmentioned entity", "path, title, and section", "current-workspace version question", "information already present"} {
 		if !strings.Contains(prompt, needle) {
 			t.Fatalf("RAG grounding prompt missing weak-context guidance %q:\n%s", needle, prompt)
 		}

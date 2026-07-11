@@ -17,9 +17,11 @@ import (
 )
 
 type appMCPToolRunner struct {
-	servers  []app.MCPServerConfig
-	mu       sync.Mutex
-	bindings map[string]mcpToolBinding
+	servers         []app.MCPServerConfig
+	selectionActive bool
+	selected        map[string]bool
+	mu              sync.Mutex
+	bindings        map[string]mcpToolBinding
 }
 
 type mcpToolBinding struct {
@@ -40,8 +42,16 @@ const (
 	mcpToolApprovalDeny = "deny"
 )
 
-func newAppMCPToolRunner(servers []app.MCPServerConfig) process.ToolRunner {
-	return &appMCPToolRunner{servers: append([]app.MCPServerConfig(nil), servers...)}
+func newAppMCPToolRunner(servers []app.MCPServerConfig, selections ...[]string) process.ToolRunner {
+	runner := &appMCPToolRunner{servers: append([]app.MCPServerConfig(nil), servers...)}
+	if len(selections) > 0 {
+		runner.selectionActive = true
+		runner.selected = map[string]bool{}
+		for _, name := range selections[0] {
+			runner.selected[strings.TrimSpace(name)] = true
+		}
+	}
+	return runner
 }
 
 func (r *appMCPToolRunner) Tools(ctx context.Context) ([]providers.ToolDefinition, error) {
@@ -53,6 +63,13 @@ func (r *appMCPToolRunner) Tools(ctx context.Context) ([]providers.ToolDefinitio
 			continue
 		}
 		allowed := allowlistedMCPTools(server)
+		if r.selectionActive {
+			for toolName := range allowed {
+				if !r.selected[openRouterMCPToolName(server.Name, toolName)] {
+					delete(allowed, toolName)
+				}
+			}
+		}
 		if len(allowed) == 0 {
 			continue
 		}
@@ -97,6 +114,27 @@ func (r *appMCPToolRunner) Tools(ctx context.Context) ([]providers.ToolDefinitio
 		return nil, errors.Join(errs...)
 	}
 	return defs, nil
+}
+
+func routerToolCapabilities(servers []app.MCPServerConfig) []process.TurnToolCapability {
+	capabilities := []process.TurnToolCapability{process.ProviderInfoTurnCapability()}
+	for _, server := range servers {
+		if !server.Enabled {
+			continue
+		}
+		for _, configured := range server.Tools {
+			configured = normalizeMCPToolConfig(configured)
+			if configured.Name == "" || configured.Approval != mcpToolApprovalAuto {
+				continue
+			}
+			capabilities = append(capabilities, process.TurnToolCapability{
+				Name:        openRouterMCPToolName(server.Name, configured.Name),
+				Description: configured.Description,
+				Permission:  configured.Permission,
+			})
+		}
+	}
+	return capabilities
 }
 
 func (r *appMCPToolRunner) Run(ctx context.Context, call app.ChatToolCall) (app.ChatMessage, error) {

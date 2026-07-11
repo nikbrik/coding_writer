@@ -3,6 +3,7 @@ package providers
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -11,6 +12,87 @@ import (
 
 	"github.com/nikbrik/coding_writer/internal/app"
 )
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) {
+	return f(req)
+}
+
+func TestInferencePolicyAppliesSettingsByPurpose(t *testing.T) {
+	fake := NewFakeProvider()
+	ctx := WithInferencePolicy(context.Background(), InferencePolicy{
+		Internal: InferenceSettings{ReasoningEffort: "none", MaxTokens: 256, Temperature: 0},
+		Answer:   InferenceSettings{ReasoningEffort: "high", MaxTokens: 4096, Temperature: 0.4},
+	})
+	if _, err := fake.Complete(ctx, CompletionRequest{Purpose: PurposeValidator, Model: "fake/model"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fake.Complete(ctx, CompletionRequest{Purpose: PurposeChat, Model: "fake/model"}); err != nil {
+		t.Fatal(err)
+	}
+	calls := fake.SnapshotCalls()
+	if len(calls) != 2 || calls[0].MaxTokens == nil || *calls[0].MaxTokens != 256 || calls[1].MaxTokens == nil || *calls[1].MaxTokens != 4096 {
+		t.Fatalf("policy not applied by purpose: %+v", calls)
+	}
+}
+
+func TestOpenRouterSendsOllamaInferenceParameters(t *testing.T) {
+	var requestBody map[string]any
+	provider := NewOpenAICompatibleProvider("http://127.0.0.1:11434/v1", "", true)
+	provider.Client = &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		if err := json.NewDecoder(req.Body).Decode(&requestBody); err != nil {
+			t.Fatal(err)
+		}
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": []string{"application/json"}},
+			Body:       io.NopCloser(strings.NewReader(`{"id":"local","model":"qwen3.5:9b","choices":[{"message":{"content":"ok"}}]}`)),
+		}, nil
+	})}
+	effort := "medium"
+	maxTokens := 1536
+	temperature := 0.3
+	if _, err := provider.Complete(context.Background(), CompletionRequest{
+		Purpose:         PurposeChat,
+		Model:           "qwen3.5:9b",
+		ReasoningEffort: &effort,
+		MaxTokens:       &maxTokens,
+		Temperature:     &temperature,
+		Messages:        []app.ChatMessage{{Role: app.RoleUser, Content: "hello"}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if requestBody["reasoning_effort"] != "medium" || requestBody["max_tokens"] != float64(1536) || requestBody["temperature"] != 0.3 {
+		t.Fatalf("missing Ollama inference parameters: %+v", requestBody)
+	}
+}
+
+func TestOpenRouterDoesNotSendOllamaReasoningFieldToCloud(t *testing.T) {
+	var requestBody map[string]any
+	provider := NewOpenAICompatibleProvider("https://api.example.com/v1", "", true)
+	provider.Client = &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		if err := json.NewDecoder(req.Body).Decode(&requestBody); err != nil {
+			t.Fatal(err)
+		}
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": []string{"application/json"}},
+			Body:       io.NopCloser(strings.NewReader(`{"id":"cloud","model":"cloud/model","choices":[{"message":{"content":"ok"}}]}`)),
+		}, nil
+	})}
+	effort := "high"
+	maxTokens := 2048
+	if _, err := provider.Complete(context.Background(), CompletionRequest{Purpose: PurposeChat, Model: "cloud/model", ReasoningEffort: &effort, MaxTokens: &maxTokens}); err != nil {
+		t.Fatal(err)
+	}
+	if _, exists := requestBody["reasoning_effort"]; exists {
+		t.Fatalf("cloud request received Ollama-only reasoning field: %+v", requestBody)
+	}
+	if requestBody["max_tokens"] != float64(2048) {
+		t.Fatalf("max_tokens missing from cloud request: %+v", requestBody)
+	}
+}
 
 func TestOpenRouterMissingAPIKeyDoesNotCallHTTP(t *testing.T) {
 	t.Setenv("OPENROUTER_API_KEY", "")
@@ -26,6 +108,143 @@ func TestOpenRouterMissingAPIKeyDoesNotCallHTTP(t *testing.T) {
 	}
 	if called {
 		t.Fatal("HTTP called without API key")
+	}
+}
+
+func TestOpenRouterLocalOllamaDoesNotRequireAPIKey(t *testing.T) {
+	t.Setenv("OPENROUTER_API_KEY", "")
+	var authHeader string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		authHeader = r.Header.Get("Authorization")
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"completion_local","model":"qwen3.5:9b","choices":[{"message":{"content":"local ok"}}]}`))
+	}))
+	defer server.Close()
+	provider := NewOpenRouterProvider(server.URL)
+	provider.APIKeyOptional = true
+	res, err := provider.Complete(context.Background(), CompletionRequest{Purpose: PurposeChat, Model: "qwen3.5:9b", Messages: []app.ChatMessage{{Role: app.RoleUser, Content: "hi"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if authHeader != "" {
+		t.Fatalf("local ollama request should not send authorization header, got %q", authHeader)
+	}
+	if res.Message.Content != "local ok" || res.Model != "qwen3.5:9b" {
+		t.Fatalf("bad local response: %+v", res)
+	}
+}
+
+func TestOpenRouterStreamsChatCompletionDeltas(t *testing.T) {
+	t.Setenv("OPENROUTER_API_KEY", "")
+	var requestBody map[string]any
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if err := json.NewDecoder(r.Body).Decode(&requestBody); err != nil {
+			t.Fatal(err)
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = w.Write([]byte("data: {\"id\":\"stream_1\",\"model\":\"qwen3.5:9b\",\"choices\":[{\"delta\":{\"content\":\"\",\"reasoning\":\"Thinking\"}}]}\n\n"))
+		_, _ = w.Write([]byte("data: {\"id\":\"stream_1\",\"model\":\"qwen3.5:9b\",\"choices\":[{\"delta\":{\"content\":\"При\"}}]}\n\n"))
+		_, _ = w.Write([]byte("data: {\"id\":\"stream_1\",\"model\":\"qwen3.5:9b\",\"choices\":[{\"delta\":{\"content\":\"вет\"}}]}\n\n"))
+		_, _ = w.Write([]byte("data: [DONE]\n\n"))
+	}))
+	defer server.Close()
+
+	provider := NewOpenRouterProvider(server.URL)
+	provider.APIKeyOptional = true
+	var deltas []string
+	var reasoning []string
+	res, err := provider.Complete(context.Background(), CompletionRequest{
+		Purpose:     PurposeChat,
+		Model:       "qwen3.5:9b",
+		Messages:    []app.ChatMessage{{Role: app.RoleUser, Content: "Привет"}},
+		OnDelta:     func(delta string) { deltas = append(deltas, delta) },
+		OnReasoning: func(delta string) { reasoning = append(reasoning, delta) },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if requestBody["stream"] != true {
+		t.Fatalf("stream flag missing: %+v", requestBody)
+	}
+	if got := strings.Join(deltas, ""); got != "Привет" {
+		t.Fatalf("bad streamed deltas: %q", got)
+	}
+	if got := strings.Join(reasoning, ""); got != "Thinking" {
+		t.Fatalf("reasoning stream was not reported: %q", got)
+	}
+	if res.Message.Content != "Привет" || res.ProviderID != "stream_1" || res.Model != "qwen3.5:9b" {
+		t.Fatalf("bad final streamed response: %+v", res)
+	}
+}
+
+func TestStreamObserverStreamsInternalValidatorCall(t *testing.T) {
+	t.Setenv("OPENROUTER_API_KEY", "")
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = w.Write([]byte("data: {\"id\":\"validator_stream\",\"model\":\"qwen3.5:9b\",\"choices\":[{\"delta\":{\"reasoning\":\"check\"}}]}\n\n"))
+		_, _ = w.Write([]byte("data: {\"id\":\"validator_stream\",\"model\":\"qwen3.5:9b\",\"choices\":[{\"delta\":{\"content\":\"{\\\"verdict\\\":\\\"pass\\\"}\"}}]}\n\n"))
+		_, _ = w.Write([]byte("data: [DONE]\n\n"))
+	}))
+	defer server.Close()
+
+	var starts, dones []CompletionPurpose
+	var reasoning, output strings.Builder
+	ctx := WithStreamObserver(context.Background(), StreamObserver{
+		OnStart:     func(purpose CompletionPurpose) { starts = append(starts, purpose) },
+		OnReasoning: func(delta string) { reasoning.WriteString(delta) },
+		OnDelta:     func(delta string) { output.WriteString(delta) },
+		OnDone:      func(purpose CompletionPurpose) { dones = append(dones, purpose) },
+	})
+	provider := NewOpenRouterProvider(server.URL)
+	provider.APIKeyOptional = true
+	res, err := provider.Complete(ctx, CompletionRequest{
+		Purpose:  PurposeValidator,
+		Model:    "qwen3.5:9b",
+		JSONMode: true,
+		Messages: []app.ChatMessage{{Role: app.RoleUser, Content: "validate"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(starts) != 1 || starts[0] != PurposeValidator || len(dones) != 1 || dones[0] != PurposeValidator {
+		t.Fatalf("observer lifecycle mismatch: starts=%v dones=%v", starts, dones)
+	}
+	if reasoning.String() != "check" || output.String() != `{"verdict":"pass"}` {
+		t.Fatalf("observer stream mismatch: reasoning=%q output=%q", reasoning.String(), output.String())
+	}
+	if res.Message.Content != `{"verdict":"pass"}` {
+		t.Fatalf("bad validator response: %q", res.Message.Content)
+	}
+}
+
+func TestOpenAICompatibleProviderUsesConfiguredAPIKeyEnv(t *testing.T) {
+	t.Setenv("OPENROUTER_API_KEY", "")
+	t.Setenv("OPENAI_API_KEY", "openai-test-key")
+	var authHeader string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		authHeader = r.Header.Get("Authorization")
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"completion_openai","model":"gpt-4.1-mini","choices":[{"message":{"content":"ok"}}]}`))
+	}))
+	defer server.Close()
+	provider := NewOpenAICompatibleProvider(server.URL, "OPENAI_API_KEY", false)
+	if _, err := provider.Complete(context.Background(), CompletionRequest{Purpose: PurposeChat, Model: "gpt-4.1-mini", Messages: []app.ChatMessage{{Role: app.RoleUser, Content: "hi"}}}); err != nil {
+		t.Fatal(err)
+	}
+	if authHeader != "Bearer openai-test-key" {
+		t.Fatalf("wrong auth header: %q", authHeader)
+	}
+}
+
+func TestOpenRouterDetectsLocalOllamaBaseURL(t *testing.T) {
+	if !IsLocalOllamaBaseURL("http://127.0.0.1:11434/v1") || !IsLocalOllamaBaseURL("http://localhost:11434/v1") {
+		t.Fatal("local ollama base URL was not detected")
+	}
+	if IsLocalOllamaBaseURL("http://127.0.0.1:12345/v1") || IsLocalOllamaBaseURL("https://openrouter.ai/api/v1") {
+		t.Fatal("non-ollama base URL detected as local ollama")
+	}
+	if !IsLocalOpenAICompatibleBaseURL("http://127.0.0.1:1234/v1") || IsLocalOpenAICompatibleBaseURL("https://api.openai.com/v1") {
+		t.Fatal("local OpenAI-compatible base URL detection failed")
 	}
 }
 

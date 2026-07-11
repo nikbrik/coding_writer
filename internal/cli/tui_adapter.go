@@ -111,12 +111,12 @@ func (b *ChatBackend) ListModels(ctx context.Context) (tui.ModelCatalog, error) 
 		} else {
 			catalog.Warning = strings.TrimSpace(firstNonEmpty(catalog.Warning, appErr.Message))
 		}
-		catalog.Models = appendUniqueStrings(catalog.Models, fallbackModelIDs()...)
+		catalog.Models = appendUniqueStrings(catalog.Models, fallbackModelIDsForProvider(cfg.ActiveProviderID)...)
 		catalog.Models = uniqueSortedModels(catalog.Models)
 		return catalog, nil
 	}
 	if len(models) == 0 {
-		models = fallbackModelIDs()
+		models = fallbackModelIDsForProvider(cfg.ActiveProviderID)
 	}
 	catalog.Models = appendUniqueStrings(catalog.Models, models...)
 	catalog.Models = uniqueSortedModels(catalog.Models)
@@ -172,13 +172,27 @@ func (b *ChatBackend) CreateProfile(ctx context.Context, profileID, currentSessi
 }
 
 func (b *ChatBackend) Exchange(ctx context.Context, req tui.ChatRequest) (tui.ChatResponse, error) {
+	ctx = providers.WithStreamObserver(ctx, providers.StreamObserver{
+		OnStart: func(purpose providers.CompletionPurpose) {
+			if req.OnModelCallStart != nil {
+				req.OnModelCallStart(string(purpose))
+			}
+		},
+		OnDelta:     req.OnDelta,
+		OnReasoning: req.OnReasoning,
+		OnDone: func(purpose providers.CompletionPurpose) {
+			if req.OnModelCallDone != nil {
+				req.OnModelCallDone(string(purpose))
+			}
+		},
+	})
 	if strings.TrimSpace(req.Input) != "" && !req.RenderOnly {
 		if err := b.rt.preflightProcess(ctx, process.ExchangeInput{SessionID: req.SessionID, Input: req.Input, IgnoreCurrentTask: req.IgnoreCurrentTask}); err != nil {
 			return tui.ChatResponse{OK: false, SessionID: req.SessionID, Model: b.rt.Config.ActiveModel}, err
 		}
 		b.rt.ensureProvider()
 	}
-	result, err := runChatExchange(ctx, b.rt, req.SessionID, req.Input, req.RenderOnly, req.RequireMemoryProposal, req.VerifyCommand, req.IgnoreCurrentTask)
+	result, err := runChatExchangeWithDelta(ctx, b.rt, req.SessionID, req.Input, req.RenderOnly, req.RequireMemoryProposal, req.VerifyCommand, req.IgnoreCurrentTask, req.OnDelta, req.OnReasoning, req.OnStreamReset)
 	return tui.ChatResponse{
 		OK:               result.OK,
 		SessionID:        result.SessionID,
@@ -265,6 +279,22 @@ func toTUISlashResponse(result slashContextResult) tui.SlashResponse {
 		}
 		for _, profile := range result.Picker.Profiles {
 			resp.Picker.Profiles = append(resp.Picker.Profiles, tui.ProfileSummary{ID: profile.ID, DisplayName: profile.DisplayName, Active: profile.ID == activeProfile})
+		}
+		activeProvider := ""
+		if result.ActiveConfig != nil {
+			activeProvider = app.NormalizeProviderID(result.ActiveConfig.ActiveProviderID)
+		}
+		for _, provider := range result.Picker.Providers {
+			resp.Picker.Providers = append(resp.Picker.Providers, tui.ProviderSummary{
+				ID:           provider.ID,
+				Label:        provider.Label,
+				BaseURL:      provider.BaseURL,
+				APIKeyEnv:    provider.APIKeyEnv,
+				DefaultModel: provider.DefaultModel,
+				Detail:       provider.Detail,
+				Local:        provider.Local,
+				Active:       provider.ID == activeProvider,
+			})
 		}
 	}
 	return resp
@@ -362,6 +392,18 @@ func (b *ChatBackend) Evidence(ctx context.Context, taskID, sessionID string, re
 }
 
 func fallbackModelIDs() []string {
+	return fallbackModelIDsForProvider(app.ProviderOpenRouter)
+}
+
+func fallbackModelIDsForProvider(providerID string) []string {
+	switch app.NormalizeProviderID(providerID) {
+	case app.ProviderOpenAI:
+		return []string{"gpt-4.1-mini"}
+	case app.ProviderOllama:
+		return []string{"qwen3.5:9b"}
+	case app.ProviderLMStudio, app.ProviderLlamaCPP:
+		return nil
+	}
 	return []string{
 		"anthropic/claude-3.5-sonnet",
 		"fake/model",

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"sort"
 	"strings"
 	"time"
 
@@ -36,6 +37,7 @@ type ProcessController struct {
 	AuditStore         *AuditStore
 	SemanticValidator  *SemanticValidator
 	InvariantValidator *SemanticValidator
+	TurnRouter         *TurnRouter
 	PromptImprover     *PromptImprover
 	PlanningSwarm      *PlanningSwarm
 	AgentRunner        *AgentRunner
@@ -55,6 +57,85 @@ type ExchangeInput struct {
 	SkipPromptImprovement bool
 	SkipInputInvariants   bool
 	IgnoreCurrentTask     bool
+	TurnCapabilities      TurnCapabilities
+	MinimalValidation     bool
+	ClassifyMemory        bool
+	EnableTaskMemory      bool
+	RouteAuthoritative    bool
+	OnDelta               func(string)
+	OnReasoning           func(string)
+	OnStreamReset         func()
+}
+
+// PrepareTurn routes a turn and makes its inference settings available to all
+// subsequent model calls in the exchange.
+func (c *ProcessController) PrepareTurn(ctx context.Context, input ExchangeInput, capabilities TurnCapabilities) (context.Context, TurnRoute, []string, error) {
+	if c == nil {
+		return ctx, TurnRoute{}, nil, app.NewError(app.CategoryInternal, "missing_process_controller", "process controller is required", nil)
+	}
+	if input.RenderOnly || c.TurnRouter == nil || strings.TrimSpace(input.Input) == "" {
+		return ctx, TurnRoute{}, nil, nil
+	}
+	if route, ok := TurnRouteFromContext(ctx); ok {
+		return ctx, route, nil, nil
+	}
+	if validation.HasSecret(input.Input) {
+		return ctx, TurnRoute{}, nil, app.NewError(app.CategoryValidation, "secret_blocked", "secret-like input cannot be sent to provider", nil)
+	}
+	preflight, err := c.resolveProcessState(input)
+	if err != nil {
+		return ctx, TurnRoute{}, nil, err
+	}
+	sessionID := input.SessionID
+	if sessionID == "" {
+		sessionID = app.NewID("session")
+	}
+	prepared, route, warnings := c.prepareTurnForState(ctx, sessionID, input.Input, preflight.Task, preflight.Stage, preflight.Action, capabilities)
+	return prepared, route, warnings, nil
+}
+
+func (c *ProcessController) prepareTurnForState(ctx context.Context, sessionID, userInput string, task *app.TaskState, stage app.TaskStage, action ActionKind, capabilities TurnCapabilities) (context.Context, TurnRoute, []string) {
+	if c.TurnRouter == nil || strings.TrimSpace(userInput) == "" {
+		return ctx, TurnRoute{}, nil
+	}
+	if route, ok := TurnRouteFromContext(ctx); ok {
+		return ctx, route, nil
+	}
+	_ = c.saveAudit(sessionID, task, stage, action, "turn_route_call", nil, "", "", c.Model)
+	route, routeErr := c.TurnRouter.Route(ctx, TurnRoutingInput{
+		SessionID:    sessionID,
+		UserInput:    userInput,
+		Stage:        stage,
+		Action:       action,
+		Task:         task,
+		Capabilities: capabilities,
+	})
+	warnings := []string{}
+	decision := "turn_route_accepted"
+	if routeErr != nil {
+		route = DefaultTurnRoute()
+		appErr := app.AsError(routeErr)
+		warnings = append(warnings, "turn routing fallback: "+appErr.Code)
+		decision = "turn_route_fallback"
+		_ = c.saveAudit(sessionID, task, stage, action, decision, []string{appErr.Message}, "", "", c.Model, auditError(routeErr), auditReason(turnRouteAuditReason(route)))
+	} else {
+		_ = c.saveAudit(sessionID, task, stage, action, decision, nil, "", "", route.Model, auditReason(turnRouteAuditReason(route)))
+	}
+	ctx = WithTurnRoute(ctx, route)
+	ctx = providers.WithInferencePolicy(ctx, route.Inference)
+	return ctx, route, warnings
+}
+
+func turnRouteAuditReason(route TurnRoute) string {
+	adjustments := ""
+	if len(route.Adjustments) > 0 {
+		adjustments = " adjustments=" + strings.Join(route.Adjustments, ",")
+	}
+	return fmt.Sprintf("route=%s action=%s signal=%s knowledge=%s missing=%d rag=%t tools=%d memory=%t internal=%s/%d/%.2f answer=%s/%d/%.2f%s; %s",
+		route.Workflow, route.ActionKind, route.TransitionSignal, route.KnowledgeStatus, len(route.MissingInfo), route.UseRAG, len(route.Tools), route.ClassifyMemory,
+		route.Inference.Internal.ReasoningEffort, route.Inference.Internal.MaxTokens, route.Inference.Internal.Temperature,
+		route.Inference.Answer.ReasoningEffort, route.Inference.Answer.MaxTokens, route.Inference.Answer.Temperature,
+		adjustments, route.Reason)
 }
 
 // RunExchange executes the gated process loop.
@@ -87,12 +168,38 @@ func (c *ProcessController) RunExchange(ctx context.Context, input ExchangeInput
 		_ = c.saveAudit(sessionID, task, stage, action, "rejected", []string{app.AsError(err).Message}, "", "", c.Model)
 		return nil, err
 	}
+	preWarnings := []string{}
+	route, routed := TurnRouteFromContext(ctx)
+	if !input.RenderOnly && !routed && c.TurnRouter != nil && strings.TrimSpace(originalInput) != "" {
+		var routeWarnings []string
+		ctx, route, routeWarnings = c.prepareTurnForState(ctx, sessionID, originalInput, preflight.Task, preflight.Stage, preflight.Action, input.TurnCapabilities)
+		preWarnings = append(preWarnings, routeWarnings...)
+		routed = route.Workflow != ""
+	}
+	if routed {
+		input.ActionKind = route.ActionKind
+		input.RouteAuthoritative = true
+		input.SkipSemanticIntent = true
+		input.ClassifyMemory = route.ClassifyMemory
+		input.EnableTaskMemory = route.Workflow == TurnWorkflowTask && route.ClassifyMemory
+		if route.Workflow == TurnWorkflowChat {
+			input.IgnoreCurrentTask = true
+			input.SkipPromptImprovement = true
+			input.SkipInputInvariants = true
+			input.MinimalValidation = true
+		}
+		preflight, err = c.resolveProcessState(input)
+		if err != nil {
+			task, stage, action := c.bestEffortState(input)
+			_ = c.saveAudit(sessionID, task, stage, action, "rejected", []string{app.AsError(err).Message}, "", "", c.Model)
+			return nil, err
+		}
+	}
 	taskPtr := preflight.Task
 	stage := preflight.Stage
 	action := preflight.Action
 	explicitTaskMemoryInput := isTaskMemoryStatement(strings.ToLower(strings.TrimSpace(originalInput)))
 	improvedPrompt := ""
-	preWarnings := []string{}
 	if !input.RenderOnly && !input.SkipPromptImprovement && strings.TrimSpace(originalInput) != "" {
 		improved, err := c.improvePrompt(ctx, sessionID, originalInput, taskPtr)
 		if err != nil {
@@ -105,6 +212,10 @@ func (c *ProcessController) RunExchange(ctx context.Context, input ExchangeInput
 		_ = c.saveAudit(sessionID, taskPtr, stage, action, "prompt_improvement_skipped", []string{"explicit internal skip"}, "", "", c.Model)
 	}
 	semanticSignal := "none"
+	if routed {
+		semanticSignal = route.TransitionSignal
+		action = actionForSemanticSignal(stage, action, semanticSignal)
+	}
 	if c.Invariants != nil && !input.SkipInputInvariants {
 		violations, err := c.checkInvariantPolicy(ctx, sessionID, "input", originalInput, taskPtr, stage, action, !input.RenderOnly)
 		if err != nil {
@@ -424,6 +535,24 @@ func (c *ProcessController) RunExchange(ctx context.Context, input ExchangeInput
 	if c.Memory == nil {
 		return nil, app.NewError(app.CategoryInternal, "missing_memory_manager", "memory manager is required", nil)
 	}
+	if !input.RenderOnly && routed && routeNeedsClarification(route, input.RAGContext) {
+		answer := route.ClarifyingQuestion
+		model := route.Model
+		if model == "" {
+			model = c.Model
+		}
+		result := &ExchangeResult{
+			Answer:   answer,
+			Model:    model,
+			Proposal: noSaveProposal(sessionID),
+			Warnings: append([]string(nil), preWarnings...),
+		}
+		_ = c.saveAudit(sessionID, taskPtr, stage, ActionAskClarification, "clarification_requested", nil, "", "", result.Model, auditReason(strings.Join(route.MissingInfo, "; ")))
+		if err := c.saveSafeAnswerExchange(ctx, sessionID, profile, taskPtr, false, originalInput, answer, result, stage, ActionAskClarification); err != nil {
+			return result, err
+		}
+		return result, nil
+	}
 	if !input.RenderOnly {
 		if c.Classifier == nil {
 			return nil, app.NewError(app.CategoryInternal, "missing_classifier", "memory classifier is required", nil)
@@ -528,7 +657,9 @@ func (c *ProcessController) RunExchange(ctx context.Context, input ExchangeInput
 		if err := c.saveSafeAnswerExchange(ctx, sessionID, profile, taskPtr, pausedGeneric, originalInput, answer, result, stage, action); err != nil {
 			return result, err
 		}
-		c.updateTaskMemoryFromExchange(ctx, sessionID, taskPtr, originalInput, answer, result, stage, action, input.RAGContext)
+		if !routed || input.EnableTaskMemory {
+			c.updateTaskMemoryFromExchange(ctx, sessionID, taskPtr, originalInput, answer, result, stage, action, input.RAGContext)
+		}
 		return result, nil
 	}
 
@@ -547,9 +678,16 @@ func (c *ProcessController) RunExchange(ctx context.Context, input ExchangeInput
 	var parseErr error
 	var validatorErrors []string
 	attempt := 0
+	runtimeRepairAttempts := 0
 	maxRetries := c.RetryController.MaxRetries
+	if ragAnswerContractApplies(action, input.RAGContext) && maxRetries > 1 {
+		maxRetries = 1
+	}
 
 	for {
+		if attempt > 0 && input.OnStreamReset != nil {
+			input.OnStreamReset()
+		}
 		if auditErr := c.saveAudit(sessionID, taskPtr, stage, action, "provider_call", nil, "", "", c.Model, auditRetry(attempt)); auditErr != nil {
 			return result, auditErr
 		}
@@ -566,8 +704,17 @@ func (c *ProcessController) RunExchange(ctx context.Context, input ExchangeInput
 		trustedEvidence = append(trustedEvidence, completion.TrustedEvidence...)
 		lastRaw = res.Message.Content
 		result.Model = res.Model
-		if c.Invariants != nil {
-			violations, err := c.checkInvariantPolicy(ctx, sessionID, "output", lastRaw, taskPtr, stage, action, true)
+		validatorErrors = nil
+		if ragAnswerContractApplies(action, input.RAGContext) {
+			rendered, _, draftErrors := RenderRAGAnswerDraft(lastRaw, input.RAGContext)
+			if len(draftErrors) > 0 {
+				validatorErrors = append(validatorErrors, draftErrors...)
+			} else {
+				lastRaw = rendered
+			}
+		}
+		if len(validatorErrors) == 0 && c.Invariants != nil {
+			violations, err := c.checkInvariantPolicy(ctx, sessionID, "output", lastRaw, taskPtr, stage, action, !input.MinimalValidation)
 			if err != nil {
 				return result, err
 			}
@@ -583,16 +730,8 @@ func (c *ProcessController) RunExchange(ctx context.Context, input ExchangeInput
 		parsed, parseErr = Parse(stage, action, lastRaw)
 		if parseErr == nil {
 			normalizeParsedActionForOutput(stage, &parsed)
-			if ragAnswerContractApplies(action, input.RAGContext) {
-				repaired := RepairRAGAnswerCitations(parsed.Raw, input.RAGContext)
-				repaired = EnsureRAGAnswerCitations(repaired, input.RAGContext)
-				if repaired != parsed.Raw {
-					parsed.Raw = repaired
-					lastRaw = repaired
-				}
-			}
 			parsed.TrustedEvidence = append([]string(nil), trustedEvidence...)
-			if c.SemanticValidator != nil {
+			if len(validatorErrors) == 0 && c.SemanticValidator != nil && !input.MinimalValidation {
 				validatorErrors = RunStructuralValidators(parsed)
 				if len(validatorErrors) == 0 {
 					validatorErrors = append(validatorErrors, c.validateRAGAnswerGrounding(ctx, sessionID, taskPtr, input, parsed)...)
@@ -620,19 +759,26 @@ func (c *ProcessController) RunExchange(ctx context.Context, input ExchangeInput
 						validatorErrors = append(validatorErrors, semanticErrors...)
 					}
 				}
-			} else {
+			} else if len(validatorErrors) == 0 {
 				validatorErrors = RunValidators(parsed)
 				if len(validatorErrors) == 0 {
 					validatorErrors = append(validatorErrors, c.validateRAGAnswerGrounding(ctx, sessionID, taskPtr, input, parsed)...)
 				}
 			}
-			if len(validatorErrors) == 0 || !shouldRetryValidatorErrors(validatorErrors) || attempt >= maxRetries {
+			if action == ActionAnswerQuestion && completion.ProviderInfo != nil {
+				validatorErrors = append(validatorErrors, ValidateRuntimeAnswer(parsed.Raw, *completion.ProviderInfo)...)
+			}
+			runtimeGroundingFailed := hasRuntimeGroundingError(validatorErrors)
+			if len(validatorErrors) == 0 || !shouldRetryValidatorErrors(validatorErrors) || attempt >= maxRetries || (runtimeGroundingFailed && runtimeRepairAttempts >= 1) {
 				break
 			}
 			if auditErr := c.saveAudit(sessionID, taskPtr, stage, action, "retried", validatorErrors, "", "", result.Model, auditRetry(attempt+1)); auditErr != nil {
 				result.Warnings = append(result.Warnings, "process audit skipped: "+app.AsError(auditErr).Code)
 			}
 			attempt++
+			if runtimeGroundingFailed {
+				runtimeRepairAttempts++
+			}
 			messages = append(messages, app.ChatMessage{ID: app.NewID("msg"), Role: app.RoleSystem, Content: c.RetryController.CorrectionPrompt(validatorErrors), CreatedAt: time.Now().UTC()})
 			continue
 		}
@@ -671,7 +817,9 @@ func (c *ProcessController) RunExchange(ctx context.Context, input ExchangeInput
 			if err := c.saveSafeAnswerExchange(ctx, sessionID, profile, taskPtr, pausedGeneric, originalInput, answer, result, stage, action); err != nil {
 				return result, err
 			}
-			c.updateTaskMemoryFromExchange(ctx, sessionID, taskPtr, originalInput, answer, result, stage, action, input.RAGContext)
+			if !routed || input.EnableTaskMemory {
+				c.updateTaskMemoryFromExchange(ctx, sessionID, taskPtr, originalInput, answer, result, stage, action, input.RAGContext)
+			}
 			return result, nil
 		}
 		if auditErr := c.saveAudit(sessionID, taskPtr, stage, action, "rejected", validatorErrors, "", "", result.Model); auditErr != nil {
@@ -775,7 +923,13 @@ func (c *ProcessController) RunExchange(ctx context.Context, input ExchangeInput
 		}
 		taskPtr = &state
 	}
-	c.updateTaskMemoryFromExchange(ctx, sessionID, taskPtr, originalInput, lastRaw, result, stage, action, input.RAGContext)
+	if !routed || input.EnableTaskMemory {
+		c.updateTaskMemoryFromExchange(ctx, sessionID, taskPtr, originalInput, lastRaw, result, stage, action, input.RAGContext)
+	}
+	if routed && !input.ClassifyMemory {
+		result.Proposal = noSaveProposal(sessionID)
+		return result, nil
+	}
 
 	memoryModel := c.MemoryModel
 	if memoryModel == "" {
@@ -827,6 +981,17 @@ func (c *ProcessController) RunExchange(ctx context.Context, input ExchangeInput
 	result.Proposal = &proposal
 
 	return result, nil
+}
+
+func routeNeedsClarification(route TurnRoute, ragContext app.RAGContext) bool {
+	switch route.KnowledgeStatus {
+	case KnowledgeNeedsUser:
+		return true
+	case KnowledgeNeedsRAG:
+		return ragContext.UnknownRequired || len(ragContext.Chunks) == 0
+	default:
+		return false
+	}
 }
 
 func (c *ProcessController) saveSafeAnswerExchange(ctx context.Context, sessionID string, profile app.UserProfile, task *app.TaskState, pausedGeneric bool, userInput, answer string, result *ExchangeResult, stage app.TaskStage, action ActionKind) error {
@@ -1141,7 +1306,9 @@ func (c *ProcessController) PreflightContext(ctx context.Context, input Exchange
 		return err
 	}
 	if c.Invariants != nil {
-		violations, err := c.checkInvariantPolicy(ctx, sessionID, "input", input.Input, preflight.Task, preflight.Stage, preflight.Action, true)
+		// Preflight only runs hard local checks. Semantic invariant evaluation belongs
+		// to RunExchange, after the turn router has selected call parameters.
+		violations, err := c.checkInvariantPolicy(ctx, sessionID, "input", input.Input, preflight.Task, preflight.Stage, preflight.Action, false)
 		if err != nil {
 			return err
 		}
@@ -1239,7 +1406,7 @@ func (c *ProcessController) resolveProcessState(input ExchangeInput) (resolvedPr
 	action := input.ActionKind
 	if action == "" {
 		action = resolvedAction
-	} else if action == ActionAnswerQuestion && resolvedAction != ActionAnswerQuestion {
+	} else if !input.RouteAuthoritative && action == ActionAnswerQuestion && resolvedAction != ActionAnswerQuestion {
 		action = resolvedAction
 	}
 	if !action.Valid() {
@@ -1268,7 +1435,8 @@ func (c *ProcessController) resolveProcessState(input ExchangeInput) (resolvedPr
 		action = ActionPlanTask
 	}
 
-	if stage == "" && action != ActionAnswerQuestion && autoStartTitle == "" {
+	detachedChatAction := action == ActionAnswerQuestion || input.RouteAuthoritative && input.IgnoreCurrentTask && action == ActionAskClarification
+	if stage == "" && !detachedChatAction && autoStartTitle == "" {
 		return resolvedProcessState{}, app.ErrorWithHint(app.CategoryValidation, "missing_task", "no active task; start a task before process actions", "use /task start <title> to create a task", nil)
 	}
 
@@ -1692,6 +1860,7 @@ func (c *ProcessController) reviewerEvidenceContext(task *app.TaskState, session
 type primaryCompletion struct {
 	Response        providers.CompletionResponse
 	TrustedEvidence []string
+	ProviderInfo    *ProviderInfoResult
 }
 
 func (c *ProcessController) completePrimary(ctx context.Context, sessionID string, task *app.TaskState, stage app.TaskStage, action ActionKind, input ExchangeInput, messages []app.ChatMessage) (primaryCompletion, error) {
@@ -1746,76 +1915,209 @@ func (c *ProcessController) completePrimary(ctx context.Context, sessionID strin
 			Model:   run.Model,
 		}}, nil
 	}
-	return c.completePrimaryChat(ctx, sessionID, task, stage, action, messages, RequiresSchema(action))
+	ragJSON := ragAnswerContractApplies(action, input.RAGContext)
+	return c.completePrimaryChat(ctx, sessionID, task, stage, action, messages, RequiresSchema(action) || ragJSON, ragJSON, input.OnDelta, input.OnReasoning)
 }
 
-func (c *ProcessController) completePrimaryChat(ctx context.Context, sessionID string, task *app.TaskState, stage app.TaskStage, action ActionKind, messages []app.ChatMessage, jsonMode bool) (primaryCompletion, error) {
+func (c *ProcessController) completePrimaryChat(ctx context.Context, sessionID string, task *app.TaskState, stage app.TaskStage, action ActionKind, messages []app.ChatMessage, jsonMode, streamJSON bool, onDelta func(string), onReasoning func(string)) (primaryCompletion, error) {
+	if jsonMode && !streamJSON {
+		onDelta = nil
+		onReasoning = nil
+	}
 	if c.ToolRunner == nil {
 		res, err := c.Provider.Complete(ctx, providers.CompletionRequest{
-			Purpose:  providers.PurposeChat,
-			Model:    c.Model,
-			Messages: messages,
-			JSONMode: jsonMode,
+			Purpose:     providers.PurposeChat,
+			Model:       c.Model,
+			Messages:    messages,
+			JSONMode:    jsonMode,
+			OnDelta:     onDelta,
+			OnReasoning: onReasoning,
 		})
 		return primaryCompletion{Response: res}, err
 	}
 	tools, err := c.ToolRunner.Tools(ctx)
 	if err != nil {
 		_ = c.saveAudit(sessionID, task, stage, action, "mcp_tools_unavailable", []string{app.AsError(err).Message}, "", "", c.Model, auditError(err))
+		if routeRequiresTools(ctx) {
+			return primaryCompletion{}, app.NewError(app.CategoryProvider, "required_tools_unavailable", "required tools are unavailable", err)
+		}
 		res, err := c.Provider.Complete(ctx, providers.CompletionRequest{
-			Purpose:  providers.PurposeChat,
-			Model:    c.Model,
-			Messages: messages,
-			JSONMode: jsonMode,
+			Purpose:     providers.PurposeChat,
+			Model:       c.Model,
+			Messages:    messages,
+			JSONMode:    jsonMode,
+			OnDelta:     onDelta,
+			OnReasoning: onReasoning,
 		})
 		return primaryCompletion{Response: res}, err
 	}
 	if len(tools) == 0 {
+		if routeRequiresTools(ctx) {
+			return primaryCompletion{}, app.NewError(app.CategoryValidation, "required_tools_unavailable", "router selected a tool but no tool definition is available", nil)
+		}
 		res, err := c.Provider.Complete(ctx, providers.CompletionRequest{
-			Purpose:  providers.PurposeChat,
-			Model:    c.Model,
-			Messages: messages,
-			JSONMode: jsonMode,
+			Purpose:     providers.PurposeChat,
+			Model:       c.Model,
+			Messages:    messages,
+			JSONMode:    jsonMode,
+			OnDelta:     onDelta,
+			OnReasoning: onReasoning,
 		})
 		return primaryCompletion{Response: res}, err
 	}
 	parallel := false
 	working := append([]app.ChatMessage(nil), messages...)
 	trustedEvidence := []string{}
+	allowedTools := make(map[string]bool, len(tools))
+	for _, tool := range tools {
+		allowedTools[tool.Function.Name] = true
+	}
+	requiredTools := requiredRouteTools(ctx)
+	calledTools := map[string]bool{}
+	var providerInfo *ProviderInfoResult
 	toolOrdinal := 0
 	for i := 0; i < maxPrimaryToolCalls; i++ {
+		toolChoice := any("auto")
+		if len(requiredTools) == 1 && toolOrdinal == 0 {
+			for name := range requiredTools {
+				toolChoice = map[string]any{"type": "function", "function": map[string]any{"name": name}}
+			}
+		}
 		res, err := c.Provider.Complete(ctx, providers.CompletionRequest{
 			Purpose:           providers.PurposeChat,
 			Model:             c.Model,
 			Messages:          working,
 			JSONMode:          jsonMode,
 			Tools:             tools,
-			ToolChoice:        "auto",
+			ToolChoice:        toolChoice,
 			ParallelToolCalls: &parallel,
 		})
 		if err != nil {
 			return primaryCompletion{Response: res, TrustedEvidence: trustedEvidence}, err
 		}
 		if len(res.ToolCalls) == 0 {
-			return primaryCompletion{Response: res, TrustedEvidence: trustedEvidence}, nil
+			if missing := missingRequiredTools(requiredTools, calledTools); len(missing) > 0 {
+				return primaryCompletion{}, app.NewError(app.CategoryValidation, "required_tool_not_called", "model did not call required tool: "+strings.Join(missing, ", "), nil)
+			}
+			if toolOrdinal > 0 && strings.TrimSpace(res.Message.Content) == "" {
+				_ = c.saveAudit(sessionID, task, stage, action, "mcp_empty_final_retry", []string{"empty assistant output after successful tool result"}, "", "", res.Model, auditReason(fmt.Sprintf("tools=%d", toolOrdinal)))
+				finalMessages := append([]app.ChatMessage(nil), working...)
+				finalMessages = append(finalMessages, app.ChatMessage{
+					Role:    app.RoleSystem,
+					Content: "Tool calls are complete. Return the final assistant answer now using only the tool results above. Do not call tools and do not return an empty response.",
+				})
+				final, finalErr := c.Provider.Complete(ctx, providers.CompletionRequest{
+					Purpose:     providers.PurposeChat,
+					Model:       c.Model,
+					Messages:    finalMessages,
+					JSONMode:    jsonMode,
+					OnDelta:     onDelta,
+					OnReasoning: onReasoning,
+				})
+				return primaryCompletion{Response: final, TrustedEvidence: trustedEvidence, ProviderInfo: providerInfo}, finalErr
+			}
+			return primaryCompletion{Response: res, TrustedEvidence: trustedEvidence, ProviderInfo: providerInfo}, nil
 		}
 		assistant := res.Message
 		assistant.ToolCalls = append([]app.ChatToolCall(nil), res.ToolCalls...)
 		working = append(working, assistant)
 		for _, call := range res.ToolCalls {
+			if !allowedTools[call.Function.Name] {
+				return primaryCompletion{}, app.NewError(app.CategoryValidation, "unselected_tool_call", "model called a tool that was not selected", nil)
+			}
 			toolOrdinal++
-			_ = c.saveAudit(sessionID, task, stage, action, "mcp_tool_call", nil, "", "", res.Model, auditReason(mcpToolCallAuditReason(toolOrdinal, call.Function.Name)))
+			callDecision, resultDecision := toolAuditDecisions(call.Function.Name)
+			_ = c.saveAudit(sessionID, task, stage, action, callDecision, nil, "", "", res.Model, auditReason(toolCallAuditReason(toolOrdinal, call.Function.Name)))
 			toolMsg, err := c.ToolRunner.Run(ctx, call)
 			if err != nil {
 				return primaryCompletion{}, err
 			}
 			working = append(working, toolMsg)
-			trustedEvidence = append(trustedEvidence, mcpToolTrustedEvidence(call.Function.Name, toolMsg.Content))
-			_ = c.saveAudit(sessionID, task, stage, action, "mcp_tool_result", nil, "", "", res.Model, auditReason(mcpToolResultAuditReason(toolOrdinal, call.Function.Name, toolMsg.Content)))
+			calledTools[call.Function.Name] = true
+			trustedEvidence = append(trustedEvidence, toolTrustedEvidence(call.Function.Name, toolMsg.Content))
+			if call.Function.Name == ProviderInfoToolName {
+				parsed, parseErr := DecodeProviderInfoResult(toolMsg.Content)
+				if parseErr != nil {
+					return primaryCompletion{}, parseErr
+				}
+				providerInfo = &parsed
+			}
+			_ = c.saveAudit(sessionID, task, stage, action, resultDecision, nil, "", "", res.Model, auditReason(toolResultAuditReason(toolOrdinal, call.Function.Name, toolMsg.Content)))
+		}
+		if len(requiredTools) > 0 && len(missingRequiredTools(requiredTools, calledTools)) == 0 {
+			finalMessages := append([]app.ChatMessage(nil), working...)
+			finalMessages = append(finalMessages, app.ChatMessage{
+				ID: app.NewID("msg"), Role: app.RoleSystem, CreatedAt: time.Now().UTC(),
+				Content: finalToolAnswerInstruction(providerInfo),
+			})
+			finalOnDelta, finalOnReasoning := onDelta, onReasoning
+			if providerInfo != nil && providerInfo.IsError {
+				finalOnDelta, finalOnReasoning = nil, nil
+			}
+			final, finalErr := c.Provider.Complete(ctx, providers.CompletionRequest{
+				Purpose: providers.PurposeChat, Model: c.Model, Messages: finalMessages, JSONMode: jsonMode,
+				OnDelta: finalOnDelta, OnReasoning: finalOnReasoning,
+			})
+			if finalErr == nil && providerInfo != nil && providerInfo.IsError {
+				final.Message.Content = providerInfoUnavailableAnswer(*providerInfo)
+				if onDelta != nil {
+					onDelta(final.Message.Content)
+				}
+			}
+			return primaryCompletion{Response: final, TrustedEvidence: trustedEvidence, ProviderInfo: providerInfo}, finalErr
 		}
 		continue
 	}
 	return primaryCompletion{}, app.NewError(app.CategoryValidation, "mcp_tool_loop_limit", "MCP tool call limit reached", nil)
+}
+
+func routeRequiresTools(ctx context.Context) bool {
+	route, ok := TurnRouteFromContext(ctx)
+	return ok && route.KnowledgeStatus == KnowledgeNeedsTool && len(route.Tools) > 0
+}
+
+func requiredRouteTools(ctx context.Context) map[string]bool {
+	if !routeRequiresTools(ctx) {
+		return nil
+	}
+	route, _ := TurnRouteFromContext(ctx)
+	required := make(map[string]bool, len(route.Tools))
+	for _, name := range route.Tools {
+		required[name] = true
+	}
+	return required
+}
+
+func missingRequiredTools(required, called map[string]bool) []string {
+	missing := make([]string, 0, len(required))
+	for name := range required {
+		if !called[name] {
+			missing = append(missing, name)
+		}
+	}
+	sort.Strings(missing)
+	return missing
+}
+
+func finalToolAnswerInstruction(providerInfo *ProviderInfoResult) string {
+	if providerInfo == nil {
+		return "Tool calls are complete. Return the final assistant answer using only the user request and tool results above. Do not call tools again."
+	}
+	return "The cw__provider_info call is complete. Answer only from its typed evidence. Distinguish configuration from live_probe facts. " +
+		"Treat unsupported facts and errors as unverified, state that live state was not verified when applicable, and never replace missing evidence with assumptions. " +
+		"Use only API methods, absolute URLs, query parameters, required headers, and JSON fields present in api_capabilities."
+}
+
+func providerInfoUnavailableAnswer(info ProviderInfoResult) string {
+	confirmed := []string{}
+	if info.SelectedModel != nil && strings.TrimSpace(info.SelectedModel.Model) != "" {
+		confirmed = append(confirmed, "В конфигурации выбрана модель "+info.SelectedModel.Model+".")
+	}
+	if info.Connection != nil && strings.TrimSpace(info.Connection.ProviderID) != "" {
+		confirmed = append(confirmed, "В конфигурации выбран provider "+info.Connection.ProviderID+".")
+	}
+	confirmed = append(confirmed, "Часть сведений получить не удалось. Живое состояние provider/model не подтверждено; повторите запрос после восстановления соединения.")
+	return strings.Join(confirmed, " ")
 }
 
 func mcpToolTrustedEvidence(toolName, result string) string {
@@ -1825,6 +2127,67 @@ func mcpToolTrustedEvidence(toolName, result string) string {
 		result = result[:maxResult] + "...(truncated)"
 	}
 	return fmt.Sprintf("app-issued MCP tool evidence: tool=%s result=%s", toolName, result)
+}
+
+func toolTrustedEvidence(toolName, result string) string {
+	if toolName == ProviderInfoToolName {
+		result = strings.TrimSpace(result)
+		const maxResult = 1200
+		if len(result) > maxResult {
+			result = result[:maxResult] + "...(truncated)"
+		}
+		return fmt.Sprintf("app-issued provider info evidence: tool=%s result=%s", toolName, result)
+	}
+	return mcpToolTrustedEvidence(toolName, result)
+}
+
+func toolAuditDecisions(toolName string) (string, string) {
+	if toolName == ProviderInfoToolName {
+		return "tool_call", "tool_result"
+	}
+	return "mcp_tool_call", "mcp_tool_result"
+}
+
+func toolCallAuditReason(ordinal int, toolName string) string {
+	if toolName == ProviderInfoToolName {
+		return fmt.Sprintf("ordinal=%d name=%s status=requested", ordinal, toolName)
+	}
+	return mcpToolCallAuditReason(ordinal, toolName)
+}
+
+func toolResultAuditReason(ordinal int, toolName, result string) string {
+	if toolName != ProviderInfoToolName {
+		return mcpToolResultAuditReason(ordinal, toolName, result)
+	}
+	status := "error"
+	facts, unsupported, errors := 0, 0, 1
+	if parsed, err := DecodeProviderInfoResult(result); err == nil {
+		status = "ok"
+		if parsed.IsError {
+			status = "partial"
+		}
+		if parsed.Connection != nil {
+			facts++
+		}
+		if parsed.SelectedModel != nil {
+			facts++
+		}
+		if parsed.AvailableModels != nil {
+			facts++
+		}
+		if parsed.RuntimeStatus != nil {
+			facts++
+		}
+		if parsed.APICapabilities != nil {
+			facts++
+		}
+		unsupported = len(parsed.UnsupportedFacts)
+		errors = len(parsed.Errors)
+		if parsed.IsError && facts == 0 {
+			status = "error"
+		}
+	}
+	return fmt.Sprintf("ordinal=%d name=%s status=%s facts=%d unsupported=%d errors=%d", ordinal, toolName, status, facts, unsupported, errors)
 }
 
 func mcpToolCallAuditReason(ordinal int, toolName string) string {
@@ -1990,6 +2353,9 @@ func rejectedOutputPrompt(raw string) string {
 
 func shouldRetryValidatorErrors(errs []string) bool {
 	for _, err := range errs {
+		if strings.HasPrefix(err, runtimeGroundingPrefix) {
+			return true
+		}
 		lower := strings.ToLower(err)
 		if strings.Contains(lower, "rag_citation:") || strings.Contains(lower, "rag_grounding:") {
 			return true

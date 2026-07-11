@@ -105,13 +105,18 @@ type Model struct {
 	width  int
 	height int
 
-	input     textarea.Model
-	timeline  viewport.Model
-	sidebar   viewport.Model
-	spinner   spinner.Model
-	active    Pane
-	busy      bool
-	busyLabel string
+	input              textarea.Model
+	timeline           viewport.Model
+	sidebar            viewport.Model
+	spinner            spinner.Model
+	active             Pane
+	busy               bool
+	busyLabel          string
+	streamingAnswer    string
+	streamingReasoning string
+	streamPhase        string
+	streamCancel       context.CancelFunc
+	responseStartedAt  time.Time
 
 	task                *app.TaskState
 	proposal            *app.MemoryProposal
@@ -131,6 +136,7 @@ type Model struct {
 	contextPicker       *contextPickerState
 	pendingRAG          *RAGPendingAction
 	slashCursor         int
+	pasteGuard          bool
 	decisionCursor      int
 	dismissedProposalID string
 }
@@ -148,6 +154,30 @@ type exchangeFinishedMsg struct {
 	input string
 	resp  ChatResponse
 	err   error
+}
+
+type streamDeltaMsg struct {
+	delta  string
+	events <-chan tea.Msg
+}
+
+type streamResetMsg struct {
+	events <-chan tea.Msg
+}
+
+type streamReasoningMsg struct {
+	delta  string
+	events <-chan tea.Msg
+}
+
+type streamCallStartedMsg struct {
+	purpose string
+	events  <-chan tea.Msg
+}
+
+type streamCallDoneMsg struct {
+	purpose string
+	events  <-chan tea.Msg
 }
 
 type slashFinishedMsg struct {
@@ -182,6 +212,8 @@ type favoriteToggledMsg struct {
 	err    error
 }
 
+type pasteGuardClearedMsg struct{}
+
 func Run(ctx context.Context, backend Backend, in io.Reader, out io.Writer) error {
 	m := NewModel(ctx, backend)
 	opts := []tea.ProgramOption{tea.WithInput(in), tea.WithOutput(out)}
@@ -210,12 +242,12 @@ func tuiAltScreenEnabled() bool {
 func tuiMouseEnabled() bool {
 	value := strings.ToLower(strings.TrimSpace(os.Getenv("CODINGWRITER_TUI_MOUSE")))
 	switch value {
-	case "", "1", "true", "yes", "on":
+	case "1", "true", "yes", "on":
 		return true
-	case "0", "false", "no", "off":
+	case "", "0", "false", "no", "off":
 		return false
 	default:
-		return true
+		return false
 	}
 }
 
@@ -297,17 +329,34 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.rebuildFromState()
 		}
 	case exchangeFinishedMsg:
+		responseDuration := time.Duration(0)
+		if !m.responseStartedAt.IsZero() {
+			responseDuration = time.Since(m.responseStartedAt)
+		}
+		m.responseStartedAt = time.Time{}
+		partial := strings.TrimSpace(m.streamingAnswer)
+		m.streamingAnswer = ""
+		m.streamingReasoning = ""
+		m.streamPhase = ""
+		if m.streamCancel != nil {
+			m.streamCancel()
+			m.streamCancel = nil
+		}
 		m.busy = false
 		m.busyLabel = ""
 		m.input.SetValue("")
 		m.input.Focus()
 		if msg.err != nil {
-			m.err = app.AsError(msg.err)
+			appErr := app.AsError(msg.err)
+			if partial != "" && appErr.Category == app.CategoryProvider {
+				m.appendEvent("assistant", stageOfTask(m.task), "partial answer", partial, "warning")
+			}
+			m.err = appErr
 			m.appendEvent("error", "", m.err.Code, m.err.Message, "error")
 			break
 		}
 		m.err = nil
-		m.applyResponse(msg.resp)
+		m.applyResponse(msg.resp, responseDuration)
 		if shouldAutoContinueAfterPlanningApproval(msg.resp) {
 			m.busy = true
 			m.busyLabel = "LLM выполняет следующий шаг"
@@ -315,6 +364,31 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.appendEvent("system", stageOfTask(m.task), "execution started", "approved plan is running", "info")
 			cmds = append(cmds, m.runExchange(executionContinuationInput()))
 		}
+	case streamDeltaMsg:
+		m.streamingReasoning = ""
+		m.streamingAnswer += msg.delta
+		m.busyLabel = streamPhaseLabel(m.streamPhase, "output")
+		cmds = append(cmds, waitForExchangeEvent(msg.events))
+	case streamReasoningMsg:
+		m.streamingReasoning += msg.delta
+		m.busyLabel = streamPhaseLabel(m.streamPhase, "reasoning")
+		cmds = append(cmds, waitForExchangeEvent(msg.events))
+	case streamCallStartedMsg:
+		m.streamingAnswer = ""
+		m.streamingReasoning = ""
+		m.streamPhase = msg.purpose
+		m.busyLabel = streamPhaseLabel(msg.purpose, "starting")
+		cmds = append(cmds, waitForExchangeEvent(msg.events))
+	case streamCallDoneMsg:
+		m.streamingAnswer = ""
+		m.streamingReasoning = ""
+		m.busyLabel = streamPhaseLabel(msg.purpose, "done")
+		cmds = append(cmds, waitForExchangeEvent(msg.events))
+	case streamResetMsg:
+		m.streamingAnswer = ""
+		m.streamingReasoning = ""
+		m.busyLabel = "LLM повторяет ответ · streaming"
+		cmds = append(cmds, waitForExchangeEvent(msg.events))
 	case slashFinishedMsg:
 		m.busy = false
 		m.busyLabel = ""
@@ -405,6 +479,8 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.modelPicker.favorites = favoriteMap(msg.config.FavoriteModels)
 			m.modelPicker.rebuild()
 		}
+	case pasteGuardClearedMsg:
+		m.pasteGuard = false
 	case tea.MouseMsg:
 		if m.contextPicker == nil && m.modelPicker == nil && isMouseWheel(msg) && m.mouseScrollsSidebar(msg) {
 			var cmd tea.Cmd
@@ -442,7 +518,13 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if m.busy {
 			switch msg.String() {
 			case "ctrl+c":
+				if m.streamCancel != nil {
+					m.streamCancel()
+				}
 				return m, tea.Quit
+			}
+			if m.handleScrollKey(msg.String()) {
+				break
 			}
 			break
 		}
@@ -457,6 +539,18 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				break
 			}
 		}
+		pasteLike := msg.Paste || (msg.Type == tea.KeyRunes && len(msg.Runes) > 1)
+		if pasteLike {
+			m.pasteGuard = true
+			cmds = append(cmds, clearPasteGuardSoon())
+		}
+		if msg.Paste {
+			break
+		}
+		if m.handleScrollKey(msg.String()) {
+			inputHandled = true
+			break
+		}
 		switch msg.String() {
 		case "ctrl+c":
 			return m, tea.Quit
@@ -468,24 +562,6 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		case "down":
 			if m.slashMenuActive() {
 				m.moveSlashCursor(1)
-				break
-			}
-		case "pgup", "ctrl+u":
-			if m.activeScrollsSidebar() {
-				m.sidebar.ViewUp()
-				break
-			}
-			if m.active == PaneTimeline {
-				m.timeline.ViewUp()
-				break
-			}
-		case "pgdown", "ctrl+d":
-			if m.activeScrollsSidebar() {
-				m.sidebar.ViewDown()
-				break
-			}
-			if m.active == PaneTimeline {
-				m.timeline.ViewDown()
 				break
 			}
 		case "home":
@@ -511,6 +587,11 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		case "shift+tab":
 			m.active = (m.active + 4) % 5
 		case "enter":
+			if m.pasteGuard {
+				m.input.SetValue(m.input.Value() + "\n")
+				inputHandled = true
+				break
+			}
 			text := strings.TrimSpace(m.input.Value())
 			text = completeSlashCommand(text, m.slashCursor)
 			if text == "" {
@@ -646,6 +727,31 @@ func (m Model) sidebarWidth() int {
 
 func (m Model) wideLeftWidth() int {
 	return m.width * 60 / 100
+}
+
+func (m *Model) handleScrollKey(key string) bool {
+	switch key {
+	case "pgup", "pageup", "ctrl+u", "ctrl+up":
+		if m.activeScrollsSidebar() {
+			m.sidebar.ViewUp()
+		} else if m.active == PaneTimeline {
+			m.timeline.ViewUp()
+		} else {
+			return false
+		}
+		return true
+	case "pgdown", "pagedown", "ctrl+d", "ctrl+down":
+		if m.activeScrollsSidebar() {
+			m.sidebar.ViewDown()
+		} else if m.active == PaneTimeline {
+			m.timeline.ViewDown()
+		} else {
+			return false
+		}
+		return true
+	default:
+		return false
+	}
 }
 
 func isMouseWheel(msg tea.MouseMsg) bool {
@@ -965,11 +1071,13 @@ func (m Model) executeDecision(action decisionAction) (Model, tea.Cmd) {
 	case decisionApprovePlan:
 		m.busy = true
 		m.busyLabel = "LLM выполняет approved plan"
+		m.responseStartedAt = time.Now()
 		m.input.Blur()
 		return m, m.approvePlan()
 	case decisionRejectPlan:
 		m.busy = true
 		m.busyLabel = "LLM обрабатывает отклонение"
+		m.responseStartedAt = time.Now()
 		m.input.Blur()
 		return m, m.rejectPlan()
 	case decisionReviewMemory:
@@ -1249,6 +1357,8 @@ func slashCommandCatalog() []slashCommandItem {
 		{Command: "/profile", Description: "list profiles; includes new"},
 		{Command: "/profile <id>", Description: "switch profile/long memory"},
 		{Command: "/profile create <id>", Description: "create profile"},
+		{Command: "/provider", Description: "list model providers"},
+		{Command: "/provider <id>", Description: "switch provider"},
 		{Command: "/model", Description: "open model picker"},
 		{Command: "/model <id>", Description: "set active model"},
 		{Command: "/mcp", Description: "list configured MCP servers"},
@@ -1268,13 +1378,13 @@ func slashCommandCatalog() []slashCommandItem {
 		{Command: "/rag delete", Description: "delete local RAG stack"},
 		{Command: "/rag on", Description: "enable automatic RAG context"},
 		{Command: "/rag off", Description: "disable automatic RAG context"},
+		{Command: "/process audit", Description: "show process audit"},
 		{Command: "/memory <short|work|long>", Description: "show memory layer"},
 		{Command: "/memory propose", Description: "propose memory from latest exchange"},
 		{Command: "/memory apply", Description: "apply pending memory"},
 		{Command: "/save <short|work|long>", Description: "save note to memory"},
 		{Command: "/clear short", Description: "clear current chat memory"},
 		{Command: "/privacy", Description: "show privacy/storage summary"},
-		{Command: "/process audit", Description: "show process audit"},
 		{Command: "/help", Description: "show available commands"},
 		{Command: "/exit", Description: "quit TUI"},
 	}
@@ -1645,12 +1755,81 @@ func (m Model) toggleFavoriteModel(modelID string) tea.Cmd {
 	}
 }
 
-func (m Model) runExchange(text string) tea.Cmd {
+func (m *Model) runExchange(text string) tea.Cmd {
 	sessionID := m.sessionID
 	ignoreCurrentTask := m.task == nil || m.task.ID == ""
+	ctx, cancel := context.WithCancel(m.ctx)
+	m.streamCancel = cancel
+	m.streamingAnswer = ""
+	m.streamingReasoning = ""
+	m.streamPhase = ""
+	m.responseStartedAt = time.Now()
+	events := make(chan tea.Msg)
+	emit := func(msg tea.Msg) bool {
+		select {
+		case events <- msg:
+			return true
+		case <-ctx.Done():
+			return false
+		}
+	}
+	go func() {
+		resp, err := m.backend.Exchange(ctx, ChatRequest{
+			SessionID:             sessionID,
+			Input:                 text,
+			RequireMemoryProposal: false,
+			IgnoreCurrentTask:     ignoreCurrentTask,
+			OnDelta: func(delta string) {
+				if delta != "" {
+					emit(streamDeltaMsg{delta: delta, events: events})
+				}
+			},
+			OnReasoning: func(delta string) {
+				if delta != "" {
+					emit(streamReasoningMsg{delta: delta, events: events})
+				}
+			},
+			OnModelCallStart: func(purpose string) {
+				emit(streamCallStartedMsg{purpose: purpose, events: events})
+			},
+			OnModelCallDone: func(purpose string) {
+				emit(streamCallDoneMsg{purpose: purpose, events: events})
+			},
+			OnStreamReset: func() {
+				emit(streamResetMsg{events: events})
+			},
+		})
+		if emit(exchangeFinishedMsg{input: text, resp: resp, err: err}) {
+			close(events)
+		}
+	}()
+	return waitForExchangeEvent(events)
+}
+
+func waitForExchangeEvent(events <-chan tea.Msg) tea.Cmd {
 	return func() tea.Msg {
-		resp, err := m.backend.Exchange(m.ctx, ChatRequest{SessionID: sessionID, Input: text, RequireMemoryProposal: false, IgnoreCurrentTask: ignoreCurrentTask})
-		return exchangeFinishedMsg{input: text, resp: resp, err: err}
+		msg, ok := <-events
+		if !ok {
+			return nil
+		}
+		return msg
+	}
+}
+
+func streamPhaseLabel(purpose, state string) string {
+	purpose = strings.TrimSpace(purpose)
+	if purpose == "" {
+		purpose = "model"
+	}
+	switch state {
+	case "reasoning":
+		return purpose + " · reasoning stream"
+	case "output":
+		return purpose + " · output stream"
+	case "done":
+		return purpose + " · обрабатываю результат"
+	default:
+		return purpose + " · запускаю модель"
 	}
 }
 
@@ -1660,6 +1839,12 @@ func (m Model) runSlash(line string) tea.Cmd {
 		resp, err := m.backend.Slash(m.ctx, sessionID, line)
 		return slashFinishedMsg{line: line, resp: resp, err: err}
 	}
+}
+
+func clearPasteGuardSoon() tea.Cmd {
+	return tea.Tick(120*time.Millisecond, func(time.Time) tea.Msg {
+		return pasteGuardClearedMsg{}
+	})
 }
 
 func (m *Model) applySlashResponse(resp SlashResponse) {
@@ -1743,7 +1928,7 @@ func (m Model) resumeTask() tea.Cmd {
 	}
 }
 
-func (m *Model) applyResponse(resp ChatResponse) {
+func (m *Model) applyResponse(resp ChatResponse, responseDuration time.Duration) {
 	m.contextExpanded = true
 	if resp.Task != nil {
 		m.task = resp.Task
@@ -1754,6 +1939,8 @@ func (m *Model) applyResponse(resp ChatResponse) {
 	m.appliedArtifacts = appendUnique(m.appliedArtifacts, resp.AppliedArtifacts...)
 	m.appendResponseMCPEvents(resp.AuditEvents)
 	m.appendResponseRAGEvents(resp.AuditEvents)
+	m.appendResponseRouteEvents(resp.AuditEvents)
+	m.appendResponseLLMEvents(resp.AuditEvents)
 	m.appendResponseAuditSummary(resp.AuditEvents)
 	if resp.Transition != nil {
 		m.appendEvent("transition", resp.Transition.To, "transition", fmt.Sprintf("%s -> %s: %s", resp.Transition.From, resp.Transition.To, resp.Transition.Reason), "info")
@@ -1781,11 +1968,35 @@ func (m *Model) applyResponse(resp ChatResponse) {
 		m.appendEvent("files", stageOfTask(m.task), "applied file", file, "info")
 	}
 	if summary := summarizeAnswer(resp.Answer); summary != "" {
-		m.appendEvent("assistant", stageOfTask(m.task), "assistant answer", summary, "info")
+		title := "assistant answer"
+		if responseDuration > 0 {
+			title += " · " + formatResponseDuration(responseDuration)
+		}
+		m.appendEvent("assistant", stageOfTask(m.task), title, summary, "info")
 	}
 	title, detail := m.nextAction()
 	m.appendEvent("next", stageOfTask(m.task), title, detail, "info")
 	m.refreshEvidence()
+}
+
+func formatResponseDuration(duration time.Duration) string {
+	if duration < time.Second {
+		return fmt.Sprintf("%dms", duration.Milliseconds())
+	}
+	return fmt.Sprintf("%.1fs", duration.Seconds())
+}
+
+func (m *Model) appendResponseRouteEvents(events []process.ProcessAuditEvent) {
+	for _, event := range events {
+		if event.Decision != "turn_route_accepted" && event.Decision != "turn_route_fallback" {
+			continue
+		}
+		m.events = append(m.events, timelineEvent{
+			At: event.CreatedAt, Kind: "route", Stage: event.Stage, Decision: event.Decision,
+			Title: "turn route", Summary: firstNonEmpty(event.Reason, strings.Join(event.ValidatorErrors, "; ")),
+			Severity: auditSeverity(event),
+		})
+	}
 }
 
 func (m *Model) appendResponseAuditSummary(events []process.ProcessAuditEvent) {
@@ -1793,19 +2004,19 @@ func (m *Model) appendResponseAuditSummary(events []process.ProcessAuditEvent) {
 		return
 	}
 	last := events[len(events)-1]
-	m.appendEvent("audit", last.Stage, "audit summary", startupAuditSummary(events, last), auditSeverity(last))
+	m.appendEvent("audit", last.Stage, "audit summary", turnAuditSummary(events, last), auditSeverity(last))
 }
 
 func (m *Model) appendResponseMCPEvents(events []process.ProcessAuditEvent) {
 	for _, event := range events {
-		title, ok := mcpAuditTitle(event.Decision)
+		title, kind, ok := toolAuditTitle(event.Decision)
 		if !ok {
 			continue
 		}
 		summary := firstNonEmpty(event.Reason, strings.Join(event.ValidatorErrors, "; "), string(event.ActionKind))
 		m.events = append(m.events, timelineEvent{
 			At:       event.CreatedAt,
-			Kind:     "mcp",
+			Kind:     kind,
 			Stage:    event.Stage,
 			Decision: event.Decision,
 			Title:    title,
@@ -1834,14 +2045,38 @@ func (m *Model) appendResponseRAGEvents(events []process.ProcessAuditEvent) {
 	}
 }
 
-func mcpAuditTitle(decision string) (string, bool) {
+func toolAuditTitle(decision string) (string, string, bool) {
 	switch decision {
+	case "tool_call":
+		return "Tool call", "tool", true
+	case "tool_result":
+		return "Tool result", "tool", true
 	case "mcp_tool_call":
-		return "MCP tool call", true
+		return "MCP tool call", "mcp", true
 	case "mcp_tool_result":
-		return "MCP tool result", true
+		return "MCP tool result", "mcp", true
 	default:
-		return "", false
+		return "", "", false
+	}
+}
+
+func (m *Model) appendResponseLLMEvents(events []process.ProcessAuditEvent) {
+	for _, event := range events {
+		if event.Decision != "llm_call" {
+			continue
+		}
+		title := "LLM " + firstNonEmpty(event.LLMPurpose, "call")
+		if event.LLMDurationMS > 0 {
+			title += " · " + formatResponseDuration(time.Duration(event.LLMDurationMS)*time.Millisecond)
+		}
+		status := "success"
+		severity := "info"
+		if event.LLMSuccess != nil && !*event.LLMSuccess {
+			status = "failed"
+			severity = "error"
+		}
+		summary := fmt.Sprintf("ordinal=%d attempt=%d model=%s status=%s", event.LLMOrdinal, event.LLMAttempt, event.Model, status)
+		m.events = append(m.events, timelineEvent{At: event.CreatedAt, Kind: "llm", Stage: event.Stage, Decision: event.Decision, Title: title, Summary: summary, Severity: severity})
 	}
 }
 
@@ -1974,6 +2209,14 @@ func (m *Model) appendStartupAudit(events []process.ProcessAuditEvent) {
 }
 
 func startupAuditSummary(events []process.ProcessAuditEvent, last process.ProcessAuditEvent) string {
+	return scopedAuditSummary(events, last, "context")
+}
+
+func turnAuditSummary(events []process.ProcessAuditEvent, last process.ProcessAuditEvent) string {
+	return scopedAuditSummary(events, last, "turn")
+}
+
+func scopedAuditSummary(events []process.ProcessAuditEvent, last process.ProcessAuditEvent, scope string) string {
 	counts := map[string]int{}
 	for _, event := range events {
 		key := strings.TrimSpace(event.Decision)
@@ -1986,7 +2229,14 @@ func startupAuditSummary(events []process.ProcessAuditEvent, last process.Proces
 		counts[key]++
 	}
 	parts := []string{}
-	for _, key := range []string{"provider_call", "agent_call", "agent_accepted", "retried", "rejected", "transitioned", "accepted"} {
+	if counts["llm_call"] > 0 {
+		parts = append(parts, fmt.Sprintf("llm_calls=%d", counts["llm_call"]))
+		delete(counts, "llm_call")
+	} else if counts["provider_call"] > 0 {
+		parts = append(parts, fmt.Sprintf("provider_call=%d", counts["provider_call"]))
+		delete(counts, "provider_call")
+	}
+	for _, key := range []string{"agent_call", "agent_accepted", "retried", "rejected", "transitioned", "accepted"} {
 		if counts[key] > 0 {
 			parts = append(parts, fmt.Sprintf("%s=%d", key, counts[key]))
 			delete(counts, key)
@@ -1997,9 +2247,9 @@ func startupAuditSummary(events []process.ProcessAuditEvent, last process.Proces
 		parts = append(parts, "last: "+lastReason)
 	}
 	if len(parts) == 0 {
-		return fmt.Sprintf("%d context audit events", len(events))
+		return fmt.Sprintf("%d %s audit events", len(events), scope)
 	}
-	return fmt.Sprintf("%d context audit events; %s", len(events), strings.Join(parts, " "))
+	return fmt.Sprintf("%d %s audit events; %s", len(events), scope, strings.Join(parts, " "))
 }
 
 func summarizeAuditReason(reason string) string {
@@ -2152,12 +2402,19 @@ func (m Model) busyTimelineEvent() timelineEvent {
 	if label == "" {
 		label = "работаю"
 	}
+	summary := "ожидаю ответ; можно смотреть progress прямо здесь"
+	if strings.TrimSpace(m.streamingReasoning) != "" {
+		summary = safe(m.streamingReasoning)
+	}
+	if strings.TrimSpace(m.streamingAnswer) != "" {
+		summary = safe(m.streamingAnswer)
+	}
 	return timelineEvent{
 		At:       time.Now().UTC(),
 		Kind:     "progress",
 		Stage:    stageOfTask(m.task),
 		Title:    m.spinner.View() + " " + label,
-		Summary:  "ожидаю ответ; можно смотреть progress прямо здесь",
+		Summary:  summary,
 		Severity: "info",
 	}
 }
@@ -2206,7 +2463,7 @@ func eventKindStyle(kind string) lipgloss.Style {
 		return style.Foreground(lipgloss.Color("110"))
 	case "audit":
 		return style.Foreground(lipgloss.Color("153"))
-	case "mcp":
+	case "mcp", "tool", "llm":
 		return style.Foreground(lipgloss.Color("75"))
 	case "progress":
 		return style.Foreground(lipgloss.Color("156"))
@@ -2257,7 +2514,7 @@ func eventTitleStyle(ev timelineEvent) lipgloss.Style {
 	if ev.Kind == "progress" {
 		return style.Bold(true).Foreground(lipgloss.Color("156"))
 	}
-	if ev.Kind == "mcp" {
+	if ev.Kind == "mcp" || ev.Kind == "tool" || ev.Kind == "llm" {
 		return style.Bold(true).Foreground(lipgloss.Color("75"))
 	}
 	if ev.Kind == "next" {
@@ -2275,7 +2532,7 @@ func eventDecisionStyle(decision string) lipgloss.Style {
 		return style.Foreground(lipgloss.Color("214"))
 	case "rejected", "agent_rejected", "transition_failed", "persistence_failed":
 		return style.Foreground(lipgloss.Color("209"))
-	case "provider_call", "agent_call", "semantic_output_call", "semantic_intent_call", "mcp_tool_call", "mcp_tool_result":
+	case "provider_call", "agent_call", "semantic_output_call", "semantic_intent_call", "tool_call", "tool_result", "mcp_tool_call", "mcp_tool_result", "llm_call":
 		return style.Foreground(lipgloss.Color("110"))
 	default:
 		return style.Foreground(lipgloss.Color("250"))
@@ -2306,7 +2563,7 @@ func eventSummaryStyle(ev timelineEvent) lipgloss.Style {
 		return lipgloss.NewStyle().Foreground(lipgloss.Color("156"))
 	case "audit":
 		return lipgloss.NewStyle().Foreground(lipgloss.Color("153"))
-	case "mcp":
+	case "mcp", "tool", "llm":
 		return lipgloss.NewStyle().Foreground(lipgloss.Color("75"))
 	case "files":
 		return lipgloss.NewStyle().Foreground(lipgloss.Color("110"))
@@ -2684,6 +2941,10 @@ func (m Model) contextPickerEnter() tea.Cmd {
 		if item, ok := p.currentProfile(); ok {
 			return m.selectProfile(item.ID)
 		}
+	case "providers":
+		if item, ok := p.currentProvider(); ok {
+			return m.runSlash("/provider " + item.ID)
+		}
 	}
 	return nil
 }
@@ -2703,6 +2964,8 @@ func (p *contextPickerState) itemCount() int {
 		return len(p.payload.Tasks)
 	case "profiles":
 		return len(p.payload.Profiles) + 1
+	case "providers":
+		return len(p.payload.Providers)
 	default:
 		return 0
 	}
@@ -2738,6 +3001,13 @@ func (p *contextPickerState) currentProfile() (ProfileSummary, bool) {
 	return p.payload.Profiles[p.cursor], true
 }
 
+func (p *contextPickerState) currentProvider() (ProviderSummary, bool) {
+	if p == nil || p.cursor < 0 || p.cursor >= len(p.payload.Providers) {
+		return ProviderSummary{}, false
+	}
+	return p.payload.Providers[p.cursor], true
+}
+
 func (p *contextPickerState) footer() string {
 	if p == nil {
 		return ""
@@ -2753,6 +3023,8 @@ func (p *contextPickerState) footer() string {
 		return "task picker | ↑/↓ move | enter select | c close | a archive | r restore | esc close"
 	case "profiles":
 		return "profile picker | ↑/↓ move | enter select/new | esc close"
+	case "providers":
+		return "provider picker | ↑/↓ move | enter select | esc close"
 	case "sessions":
 		return "session picker | ↑/↓ move | enter resume | esc close"
 	default:
@@ -2793,6 +3065,8 @@ func pickerTitle(kind string) string {
 		return "Select task"
 	case "profiles":
 		return "Select profile"
+	case "providers":
+		return "Select provider"
 	default:
 		return "Select"
 	}
@@ -2849,6 +3123,27 @@ func (p *contextPickerState) contextLines(width int) []string {
 			out = append(out, pickerLine(i == p.cursor, fmt.Sprintf("%s %s  %s", marker, item.ID, item.DisplayName), width))
 		}
 		out = append(out, pickerLine(p.cursor == len(p.payload.Profiles), "+ new", width))
+		return out
+	case "providers":
+		if len(p.payload.Providers) == 0 {
+			return []string{"no providers"}
+		}
+		out := make([]string, 0, len(p.payload.Providers)*2)
+		for i, item := range p.payload.Providers {
+			marker := " "
+			if item.Active {
+				marker = "*"
+			}
+			key := "no api key"
+			if strings.TrimSpace(item.APIKeyEnv) != "" {
+				key = item.APIKeyEnv
+			}
+			label := fmt.Sprintf("%s %-10s %-18s %s", marker, item.ID, key, item.Detail)
+			out = append(out, pickerLine(i == p.cursor, label, width))
+			if strings.TrimSpace(item.BaseURL) != "" {
+				out = append(out, styleHint().Render(trimWidth("    "+item.BaseURL, width-2)))
+			}
+		}
 		return out
 	default:
 		return []string{"no items"}
@@ -3137,6 +3432,9 @@ func favoriteMap(models []string) map[string]bool {
 func modelProvider(modelID string) string {
 	provider, _, ok := strings.Cut(modelID, "/")
 	if !ok || strings.TrimSpace(provider) == "" {
+		if strings.Contains(modelID, ":") {
+			return "ollama"
+		}
 		return "custom"
 	}
 	return provider

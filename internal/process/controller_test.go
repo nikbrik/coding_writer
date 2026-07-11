@@ -602,14 +602,7 @@ func TestProcessControllerRAGGroundingPassAuditsAndPersists(t *testing.T) {
 	ctx := context.Background()
 	ctrl, fake, _ := newTestController(t)
 	ctrl.SemanticValidator = NewSemanticValidator(fake, "fake/model")
-	fake.ChatResponse = `## Ответ
-RAG must cite source metadata.
-
-## Источники
-- source="lecture" path="docs/rag.md" section="RAG" chunk_id="chunk-1" score=0.91
-
-## Цитаты
-- chunk_id="chunk-1" quote="RAG must cite source metadata"`
+	fake.ChatResponse = `{"answer":"RAG must cite source metadata.","used_chunk_ids":["chunk-1"]}`
 	fake.ValidatorResponses = []string{
 		`{"verdict":"pass","findings":[]}`,
 		`{"verdict":"pass","findings":[]}`,
@@ -662,14 +655,7 @@ func TestProcessControllerRAGAnswerUpdatesTaskMemoryForNextPrompt(t *testing.T) 
 	if _, err := ctrl.Tasks.Start("Day 25 RAG task memory"); err != nil {
 		t.Fatal(err)
 	}
-	fake.ChatResponse = `## Ответ
-RAG must cite source metadata.
-
-## Источники
-- source="lecture" path="docs/rag.md" section="RAG" chunk_id="chunk-1" score=0.91
-
-## Цитаты
-- chunk_id="chunk-1" quote="RAG must cite source metadata"`
+	fake.ChatResponse = `{"answer":"RAG must cite source metadata.","used_chunk_ids":["chunk-1"]}`
 	fake.ValidatorResponses = []string{
 		`{"verdict":"pass","findings":[]}`,
 		`{"verdict":"pass","findings":[]}`,
@@ -756,14 +742,7 @@ func TestProcessControllerRAGGroundingFailCloses(t *testing.T) {
 	ctrl, fake, _ := newTestController(t)
 	ctrl.RetryController.MaxRetries = 0
 	ctrl.SemanticValidator = NewSemanticValidator(fake, "fake/model")
-	fake.ChatResponse = `## Ответ
-RAG должен цитировать источники.
-
-## Источники
-- source="lecture" path="docs/rag.md" section="RAG" chunk_id="chunk-1" score=0.91
-
-## Цитаты
-- chunk_id="chunk-1" quote="RAG must cite source metadata"`
+	fake.ChatResponse = `{"answer":"RAG должен цитировать источники.","used_chunk_ids":["chunk-1"]}`
 	fake.ValidatorResponses = []string{`{"verdict":"fail","findings":[{"code":"unsupported_claim","problem":"answer is stronger than the quote","evidence":"должен"}]}`}
 
 	res, err := ctrl.RunExchange(ctx, ExchangeInput{
@@ -808,6 +787,50 @@ RAG должен цитировать источники.
 	}
 }
 
+func TestProcessControllerRAGGroundingAllowsOnlyOneRepair(t *testing.T) {
+	ctx := context.Background()
+	ctrl, fake, _ := newTestController(t)
+	ctrl.RetryController.MaxRetries = 4
+	ctrl.SemanticValidator = NewSemanticValidator(fake, "fake/model")
+	fake.ChatResponses = []string{
+		`{"answer":"Unsupported first answer.","used_chunk_ids":["chunk-1"]}`,
+		`{"answer":"Unsupported repaired answer.","used_chunk_ids":["chunk-1"]}`,
+		`{"answer":"This third answer must never be requested.","used_chunk_ids":["chunk-1"]}`,
+	}
+	fake.ValidatorResponses = []string{
+		`{"verdict":"fail","findings":[{"code":"unsupported_claim","problem":"first answer is unsupported","evidence":"first"}]}`,
+		`{"verdict":"fail","findings":[{"code":"unsupported_claim","problem":"repair is unsupported","evidence":"repaired"}]}`,
+	}
+
+	res, err := ctrl.RunExchange(ctx, ExchangeInput{
+		SessionID:          "rag_one_repair",
+		Input:              "What does the workspace say?",
+		ActionKind:         ActionAnswerQuestion,
+		SkipSemanticIntent: true,
+		MinimalValidation:  true,
+		RAGContext: app.RAGContext{Mode: "semantic", Chunks: []app.RAGChunk{{
+			Source: "workspace", Path: "docs/rag.md", Section: "RAG", ChunkID: "chunk-1",
+			Text: "Only grounded claims are accepted.", Score: 0.91,
+		}}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(res.Answer, "не знаю") {
+		t.Fatalf("second grounding failure must fail closed: %q", res.Answer)
+	}
+	if chatCalls(fake.SnapshotCalls()) != 2 || validatorCalls(fake.SnapshotCalls()) != 2 {
+		t.Fatalf("RAG must stop after one repair: %+v", fake.SnapshotCalls())
+	}
+	events, err := ctrl.AuditStore.Latest(30)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if auditDecisionCount(events, "retried") != 1 {
+		t.Fatalf("expected exactly one RAG retry: %+v", events)
+	}
+}
+
 func TestProcessControllerRunsAllowlistedToolCallBeforeFinalAnswer(t *testing.T) {
 	ctx := context.Background()
 	ctrl, fake, _ := newTestController(t)
@@ -843,6 +866,125 @@ func TestProcessControllerRunsAllowlistedToolCallBeforeFinalAnswer(t *testing.T)
 	}
 	if chatCalls(fake.SnapshotCalls()) != 2 {
 		t.Fatalf("expected two chat calls around tool execution, got %+v", fake.SnapshotCalls())
+	}
+}
+
+func TestProcessControllerRequiresProviderInfoThenStreamsFinalWithoutTools(t *testing.T) {
+	ctx := WithTurnRoute(context.Background(), providerInfoTestRoute())
+	ctrl, fake, dir := newTestController(t)
+	runner := providerInfoTestRunner()
+	ctrl.ToolRunner = runner
+	fake.ChatResponses = []string{"", "Сейчас загружена qwen3.5:9b."}
+	fake.ChatToolCalls = [][]app.ChatToolCall{providerInfoTestCall("call_provider_info")}
+	streamed := ""
+	result, err := ctrl.RunExchange(ctx, ExchangeInput{
+		SessionID: "provider_info_required", Input: "Какая модель сейчас загружена?",
+		ActionKind: ActionAnswerQuestion, OnDelta: func(delta string) { streamed += delta },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.Answer != "Сейчас загружена qwen3.5:9b." || streamed != result.Answer || len(runner.calls) != 1 {
+		t.Fatalf("provider info answer was not grounded and streamed: answer=%q stream=%q calls=%+v", result.Answer, streamed, runner.calls)
+	}
+	calls := fake.SnapshotCalls()
+	if chatCalls(calls) != 2 || len(calls[0].Tools) != 1 || len(calls[1].Tools) != 0 {
+		t.Fatalf("provider info must use tool-call completion then tool-free final completion: %+v", calls)
+	}
+	choice, ok := calls[0].ToolChoice.(map[string]any)
+	if !ok || choice["type"] != "function" {
+		t.Fatalf("single required tool must be forced: %#v", calls[0].ToolChoice)
+	}
+	events, err := NewAuditStore(dir).Latest(30)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if auditDecisionCount(events, "tool_call") != 1 || auditDecisionCount(events, "tool_result") != 1 || auditDecisionCount(events, "mcp_tool_call") != 0 {
+		t.Fatalf("provider tool audit must be generic and exact: %+v", events)
+	}
+	for _, event := range events {
+		if event.Decision == "tool_result" && (!strings.Contains(event.Reason, "facts=") || strings.Contains(event.Reason, "qwen3.5:9b")) {
+			t.Fatalf("tool audit must summarize without payload: %+v", event)
+		}
+	}
+}
+
+func TestProcessControllerFailsClosedWhenProviderInfoProbeFails(t *testing.T) {
+	failed := NewProviderInfoResult("ollama")
+	failed.IsError = true
+	failed.SelectedModel = &ProviderSelectedModelFact{Source: "configuration", Model: "qwen3.5:9b"}
+	failed.Errors = []ProviderFactError{{Fact: ProviderFactRuntimeStatus, Code: "network"}}
+	encoded, _ := json.Marshal(failed)
+	runner := &fakeToolRunner{
+		tools: []providers.ToolDefinition{ProviderInfoToolDefinition()},
+		errFn: func(call app.ChatToolCall) (string, bool) {
+			return string(encoded), call.Function.Name == ProviderInfoToolName
+		},
+	}
+	ctrl, fake, _ := newTestController(t)
+	ctrl.ToolRunner = runner
+	fake.ChatResponses = []string{"", "Текущая модель точно загружена."}
+	fake.ChatToolCalls = [][]app.ChatToolCall{providerInfoTestCall("call_provider_error")}
+	streamed := ""
+	result, err := ctrl.RunExchange(WithTurnRoute(context.Background(), providerInfoTestRoute()), ExchangeInput{
+		SessionID: "provider_info_failure", Input: "Запущена ли текущая модель?", ActionKind: ActionAnswerQuestion,
+		OnDelta: func(delta string) { streamed += delta },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(result.Answer, "В конфигурации выбрана модель qwen3.5:9b") || !strings.Contains(result.Answer, "Живое состояние provider/model не подтверждено") || strings.Contains(result.Answer, "точно загружена") || streamed != result.Answer {
+		t.Fatalf("provider failure must be fail-closed: answer=%q stream=%q", result.Answer, streamed)
+	}
+}
+
+func TestProcessControllerRejectsMissingRequiredToolCall(t *testing.T) {
+	ctrl, fake, _ := newTestController(t)
+	ctrl.ToolRunner = providerInfoTestRunner()
+	fake.ChatResponse = "I will guess the current model."
+	_, err := ctrl.RunExchange(WithTurnRoute(context.Background(), providerInfoTestRoute()), ExchangeInput{
+		SessionID: "provider_info_missing_call", Input: "Какая модель выбрана?", ActionKind: ActionAnswerQuestion,
+	})
+	if err == nil || app.AsError(err).Code != "required_tool_not_called" {
+		t.Fatalf("missing required tool call must fail closed, got %v", err)
+	}
+}
+
+func TestProcessControllerRetriesEmptyFinalAnswerAfterToolResult(t *testing.T) {
+	ctx := context.Background()
+	ctrl, fake, dir := newTestController(t)
+	runner := &fakeToolRunner{tools: []providers.ToolDefinition{{
+		Type: "function",
+		Function: providers.ToolFunction{
+			Name:       "github_api__github_repo_info",
+			Parameters: map[string]any{"type": "object"},
+		},
+	}}}
+	ctrl.ToolRunner = runner
+	fake.AllowEmptyChatResponses = true
+	fake.ChatResponses = []string{"", "", "Monitor status: healthy."}
+	fake.ChatToolCalls = [][]app.ChatToolCall{{{
+		ID:   "call_empty_final",
+		Type: "function",
+		Function: app.ChatToolCallFunction{
+			Name:      "github_api__github_repo_info",
+			Arguments: `{"owner":"nikbrik","repo":"coding_writer"}`,
+		},
+	}}}
+
+	res, err := ctrl.RunExchange(ctx, ExchangeInput{SessionID: "s_tool_empty_final", Input: "check monitor"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Answer != "Monitor status: healthy." || chatCalls(fake.SnapshotCalls()) != 3 {
+		t.Fatalf("empty final tool response was not retried: answer=%q calls=%+v", res.Answer, fake.SnapshotCalls())
+	}
+	events, err := NewAuditStore(dir).Latest(20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if auditDecisionCount(events, "mcp_empty_final_retry") != 1 {
+		t.Fatalf("missing empty-final retry audit: %+v", events)
 	}
 }
 
@@ -1192,6 +1334,120 @@ func TestProcessControllerSemanticValidatorAllowsOutput(t *testing.T) {
 	}
 	if auditDecisionCount(events, "semantic_intent_call") != 1 || auditDecisionCount(events, "semantic_output_call") != 1 {
 		t.Fatalf("semantic validator audit missing: %+v", events)
+	}
+}
+
+func TestProcessControllerResetsStreamBeforeValidatedRetry(t *testing.T) {
+	ctx := context.Background()
+	ctrl, fake, _ := newTestController(t)
+	ctrl.SemanticValidator = NewSemanticValidator(fake, "fake/model")
+	fake.ChatResponses = []string{"first rejected answer", "second accepted answer"}
+	fake.ValidatorResponses = []string{
+		`{"action_kind":"answer_question","transition_signal":"none","confidence":0.9,"reason":"informational"}`,
+		`{"verdict":"fail","findings":[{"code":"missing_user_input","problem":"retry this answer"}]}`,
+		`{"verdict":"pass","findings":[]}`,
+	}
+	streamed := ""
+	resets := 0
+	res, err := ctrl.RunExchange(ctx, ExchangeInput{
+		SessionID: "stream_retry",
+		Input:     "answer",
+		OnDelta:   func(delta string) { streamed += delta },
+		OnStreamReset: func() {
+			streamed = ""
+			resets++
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resets != 1 || streamed != "second accepted answer" {
+		t.Fatalf("stream retry was not reset: resets=%d streamed=%q", resets, streamed)
+	}
+	if res.Answer != "second accepted answer" {
+		t.Fatalf("wrong accepted answer: %q", res.Answer)
+	}
+}
+
+func TestProcessControllerRepairsRuntimeGroundingOnce(t *testing.T) {
+	ctrl, fake, _ := newTestController(t)
+	ctrl.ToolRunner = providerInfoTestRunner()
+	fake.ChatResponses = []string{
+		"",
+		"Проверьте загрузку: curl http://localhost:11434/api/tags?q=qwen3.5:9b",
+		"",
+		"Проверьте загрузку: curl http://localhost:11434/api/ps",
+	}
+	fake.ChatToolCalls = [][]app.ChatToolCall{providerInfoTestCall("call_runtime_1"), nil, providerInfoTestCall("call_runtime_2")}
+	resets := 0
+	ctx := WithTurnRoute(context.Background(), providerInfoTestRoute())
+	result, err := ctrl.RunExchange(ctx, ExchangeInput{
+		SessionID:     "runtime_grounding_repair",
+		Input:         "Как убедиться, что текущая модель находится в памяти?",
+		ActionKind:    ActionAnswerQuestion,
+		OnStreamReset: func() { resets++ },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(result.Answer, "/api/ps") || strings.Contains(result.Answer, "?q=") {
+		t.Fatalf("unexpected repaired answer: %q", result.Answer)
+	}
+	if calls := chatCalls(fake.SnapshotCalls()); calls != 4 {
+		t.Fatalf("expected tool+answer and one fresh repair pair, got %d chat calls", calls)
+	}
+	if resets != 1 {
+		t.Fatalf("expected one stream reset, got %d", resets)
+	}
+}
+
+func TestProcessControllerStopsAfterOneRuntimeGroundingRepair(t *testing.T) {
+	ctrl, fake, _ := newTestController(t)
+	ctrl.ToolRunner = providerInfoTestRunner()
+	fake.ChatResponses = []string{
+		"",
+		"curl http://localhost:11434/api/tags?q=qwen3.5:9b",
+		"",
+		"curl http://localhost:11434/api/models/running",
+	}
+	fake.ChatToolCalls = [][]app.ChatToolCall{providerInfoTestCall("call_reject_1"), nil, providerInfoTestCall("call_reject_2")}
+	ctx := WithTurnRoute(context.Background(), providerInfoTestRoute())
+	_, err := ctrl.RunExchange(ctx, ExchangeInput{
+		SessionID:  "runtime_grounding_rejected",
+		Input:      "Покажи, как проверить загруженную модель.",
+		ActionKind: ActionAnswerQuestion,
+	})
+	if err == nil || app.AsError(err).Code != "validation_failed" || !strings.Contains(err.Error(), "runtime_grounding:") {
+		t.Fatalf("expected bounded runtime grounding rejection, got %v", err)
+	}
+	if calls := chatCalls(fake.SnapshotCalls()); calls != 4 {
+		t.Fatalf("runtime grounding must retry at most once, got %d chat calls", calls)
+	}
+}
+
+func providerInfoTestRoute() TurnRoute {
+	return TurnRoute{
+		Workflow: TurnWorkflowChat, ActionKind: ActionAnswerQuestion, KnowledgeStatus: KnowledgeNeedsTool,
+		Tools: []string{ProviderInfoToolName},
+	}
+}
+
+func providerInfoTestCall(id string) []app.ChatToolCall {
+	return []app.ChatToolCall{{
+		ID: id, Type: "function",
+		Function: app.ChatToolCallFunction{Name: ProviderInfoToolName, Arguments: `{"facts":["runtime_status","api_capabilities"]}`},
+	}}
+}
+
+func providerInfoTestRunner() *fakeToolRunner {
+	result := testOllamaProviderInfo()
+	result.RuntimeStatus = &ProviderRuntimeStatusFact{Source: "live_probe", Reachable: true, LoadedModels: []string{"qwen3.5:9b"}}
+	encoded, _ := json.Marshal(result)
+	return &fakeToolRunner{
+		tools: []providers.ToolDefinition{ProviderInfoToolDefinition()},
+		errFn: func(call app.ChatToolCall) (string, bool) {
+			return string(encoded), call.Function.Name == ProviderInfoToolName
+		},
 	}
 }
 

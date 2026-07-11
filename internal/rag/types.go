@@ -91,6 +91,8 @@ type Manifest struct {
 	Files              []FileRecord              `json:"files"`
 }
 
+const CurrentIndexVersion = 2
+
 type StrategyRecord struct {
 	Chunks         int    `json:"chunks"`
 	Path           string `json:"path"`

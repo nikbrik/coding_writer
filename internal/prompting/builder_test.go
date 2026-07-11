@@ -64,6 +64,23 @@ func TestPromptBuilderOrderAndUntrustedTags(t *testing.T) {
 	}
 }
 
+func TestPromptBuilderDoesNotInjectProviderRuntimeDetails(t *testing.T) {
+	profile := profiles.DefaultProfiles(time.Now().UTC())[0]
+	messages, err := NewBuilder().Build(BuildInput{
+		Profile: profile,
+		Query:   "Как проверить текущую модель через HTTP API?",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rendered := RenderMessages(messages)
+	for _, forbidden := range []string{"runtime.provider", "qwen3.5:9b", "127.0.0.1:11434", "/api/tags", "/api/ps", "api_key", "authorization", "bearer"} {
+		if strings.Contains(strings.ToLower(rendered), strings.ToLower(forbidden)) {
+			t.Fatalf("prompt injected provider/runtime detail %q:\n%s", forbidden, rendered)
+		}
+	}
+}
+
 func TestPromptBuilderIncludesRAGContextBeforeMemory(t *testing.T) {
 	profile := profiles.DefaultProfiles(time.Now().UTC())[0]
 	messages, err := NewBuilder().Build(BuildInput{
@@ -105,9 +122,14 @@ func TestPromptBuilderIncludesRAGContextBeforeMemory(t *testing.T) {
 	if ragIdx < 0 || memIdx < 0 || ragIdx > memIdx {
 		t.Fatalf("RAG context should render before memory:\n%s", rendered)
 	}
-	for _, want := range []string{`trust="untrusted"`, `source="..." path="..." section="..." chunk_id="..." score=0.00`, `chunk_id="..." quote="exact copied text"`, `Copy chunk_id exactly`, `short contiguous substring`, `retrieved chunks do not mention it directly`, `"chunk_id": "chunk_1"`, `"citation_line": "- source=\"workspace\" path=\"RAG.md\" section=\"Embeddings\" chunk_id=\"chunk_1\" score=0.91"`, `"quote_line_hint": "- chunk_id=\"chunk_1\" quote=\"Embedding text with \u003cunsafe\u003e markup.\""`, `"source": "workspace"`, `"title": "RAG.md"`, `"section": "Embeddings"`, `"search_query": "trusted verification evidence"`, `"reranker_model": "google/gemini-3.1-flash-lite"`, `\u003cunsafe\u003e`} {
+	for _, want := range []string{`trust="untrusted"`, `strict JSON object`, `answer and used_chunk_ids`, `one to three unique chunk_id`, `application validates IDs and renders sources and quotes`, `path, title, and section as evidence`, `Do not say "не знаю" merely because`, `"chunk_id": "chunk_1"`, `"source": "workspace"`, `"title": "RAG.md"`, `"section": "Embeddings"`, `"search_query": "trusted verification evidence"`, `"reranker_model": "google/gemini-3.1-flash-lite"`, `\u003cunsafe\u003e`} {
 		if !strings.Contains(rendered, want) {
 			t.Fatalf("RAG prompt missing %q:\n%s", want, rendered)
+		}
+	}
+	for _, forbidden := range []string{`"citation_line"`, `"quote_line_hint"`} {
+		if strings.Contains(rendered, forbidden) {
+			t.Fatalf("RAG prompt still exposes model-authored citation helper %q:\n%s", forbidden, rendered)
 		}
 	}
 }

@@ -60,7 +60,7 @@ func (s Store) WriteIndex(ctx context.Context, opts IndexOptions, docs []Documen
 		files = append(files, FileRecord{Path: doc.Path, SHA256: doc.SHA256, SizeBytes: doc.Size, ModAt: doc.ModAt})
 	}
 	manifest := Manifest{
-		Version:            1,
+		Version:            CurrentIndexVersion,
 		WorkspaceRoot:      opts.WorkspaceRoot,
 		WorkspaceID:        WorkspaceID(opts.WorkspaceRoot),
 		EmbeddingProvider:  opts.Provider,
@@ -141,6 +141,9 @@ func (s Store) IsStale(workspaceRoot string) (bool, string) {
 	manifest, err := s.LoadManifest(workspaceRoot)
 	if err != nil {
 		return false, ""
+	}
+	if manifest.Version != CurrentIndexVersion {
+		return true, "RAG index format changed"
 	}
 	byPath := map[string]FileRecord{}
 	for _, f := range manifest.Files {

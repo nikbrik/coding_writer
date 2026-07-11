@@ -1,13 +1,16 @@
 package providers
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"strconv"
 	"strings"
@@ -24,38 +27,50 @@ const (
 )
 
 type OpenRouterProvider struct {
-	BaseURL string
-	Client  *http.Client
+	BaseURL        string
+	Client         *http.Client
+	APIKeyEnv      string
+	APIKeyOptional bool
 }
 
 func NewOpenRouterProvider(baseURL string) *OpenRouterProvider {
+	return NewOpenAICompatibleProvider(baseURL, "OPENROUTER_API_KEY", IsLocalOpenAICompatibleBaseURL(baseURL))
+}
+
+func NewOpenAICompatibleProvider(baseURL string, apiKeyEnv string, apiKeyOptional bool) *OpenRouterProvider {
 	if baseURL == "" {
 		baseURL = app.DefaultOpenRouterBaseURL
 	}
-	return &OpenRouterProvider{BaseURL: strings.TrimRight(baseURL, "/"), Client: &http.Client{Timeout: defaultOpenRouterTimeout}}
+	if apiKeyEnv == "" {
+		apiKeyEnv = "OPENROUTER_API_KEY"
+	}
+	baseURL = strings.TrimRight(baseURL, "/")
+	return &OpenRouterProvider{BaseURL: baseURL, Client: &http.Client{Timeout: defaultOpenRouterTimeout}, APIKeyEnv: apiKeyEnv, APIKeyOptional: apiKeyOptional || IsLocalOpenAICompatibleBaseURL(baseURL)}
 }
 
 func (p *OpenRouterProvider) ListModels(ctx context.Context) ([]string, error) {
-	key := os.Getenv("OPENROUTER_API_KEY")
-	if key == "" {
-		return nil, app.ErrorWithHint(app.CategoryProvider, "missing_api_key", "OPENROUTER_API_KEY is required", "Set OPENROUTER_API_KEY in your shell before starting cw.", nil)
+	key, hasKey, err := p.bearerToken()
+	if err != nil {
+		return nil, err
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, p.BaseURL+"/models", nil)
 	if err != nil {
 		return nil, app.NewError(app.CategoryProvider, "request_build", err.Error(), err)
 	}
-	req.Header.Set("Authorization", "Bearer "+key)
+	if hasKey {
+		req.Header.Set("Authorization", "Bearer "+key)
+	}
 	res, err := p.client().Do(req)
 	if err != nil {
 		return nil, providerTransportError(err)
 	}
 	defer res.Body.Close()
 	if res.StatusCode == http.StatusUnauthorized || res.StatusCode == http.StatusForbidden {
-		return nil, app.NewError(app.CategoryProvider, "auth", "OpenRouter authorization failed", nil)
+		return nil, app.NewError(app.CategoryProvider, "auth", "provider authorization failed", nil)
 	}
 	if res.StatusCode >= 400 {
 		_, _ = io.Copy(io.Discard, res.Body)
-		return nil, app.NewError(app.CategoryProvider, "http", fmt.Sprintf("OpenRouter status %d", res.StatusCode), nil)
+		return nil, app.NewError(app.CategoryProvider, "http", fmt.Sprintf("provider status %d", res.StatusCode), nil)
 	}
 	var parsed struct {
 		Data []struct {
@@ -72,10 +87,16 @@ func (p *OpenRouterProvider) ListModels(ctx context.Context) ([]string, error) {
 	return models, nil
 }
 
-func (p *OpenRouterProvider) Complete(ctx context.Context, req CompletionRequest) (CompletionResponse, error) {
-	key := os.Getenv("OPENROUTER_API_KEY")
-	if key == "" {
-		return CompletionResponse{}, app.ErrorWithHint(app.CategoryProvider, "missing_api_key", "OPENROUTER_API_KEY is required", "Set OPENROUTER_API_KEY in your shell before starting cw.", nil)
+func (p *OpenRouterProvider) Complete(ctx context.Context, req CompletionRequest) (response CompletionResponse, retErr error) {
+	req = applyInferencePolicy(ctx, req)
+	finishTrace := observeCompletion(ctx, req)
+	defer func() { finishTrace(retErr) }()
+	onDelta, onReasoning, onStart, onDone := streamCallbacks(ctx, req)
+	onStart()
+	defer onDone()
+	key, hasKey, err := p.bearerToken()
+	if err != nil {
+		return CompletionResponse{}, err
 	}
 	if req.Model == "" {
 		return CompletionResponse{}, app.NewError(app.CategoryProvider, "missing_model", "active model is required", nil)
@@ -84,6 +105,10 @@ func (p *OpenRouterProvider) Complete(ctx context.Context, req CompletionRequest
 	body := map[string]any{
 		"model":    req.Model,
 		"messages": toOpenRouterMessages(req.Messages),
+	}
+	stream := (onDelta != nil || onReasoning != nil) && len(req.Tools) == 0
+	if stream {
+		body["stream"] = true
 	}
 	if len(req.Tools) > 0 {
 		body["tools"] = req.Tools
@@ -100,6 +125,12 @@ func (p *OpenRouterProvider) Complete(ctx context.Context, req CompletionRequest
 	if req.Temperature != nil {
 		body["temperature"] = *req.Temperature
 	}
+	if req.MaxTokens != nil {
+		body["max_tokens"] = *req.MaxTokens
+	}
+	if req.ReasoningEffort != nil && IsLocalOllamaBaseURL(p.BaseURL) {
+		body["reasoning_effort"] = *req.ReasoningEffort
+	}
 	var buf bytes.Buffer
 	if err := json.NewEncoder(&buf).Encode(body); err != nil {
 		return CompletionResponse{}, app.NewError(app.CategoryProvider, "request_encode", err.Error(), err)
@@ -107,7 +138,7 @@ func (p *OpenRouterProvider) Complete(ctx context.Context, req CompletionRequest
 	bodyBytes := buf.Bytes()
 	var lastErr error
 	for attempt := 0; attempt < 3; attempt++ {
-		response, retry, retryAfter, err := p.completeOnce(ctx, key, req.Model, bodyBytes)
+		response, retry, retryAfter, err := p.completeOnce(ctx, key, hasKey, req.Model, bodyBytes, onDelta, onReasoning, stream)
 		if err == nil {
 			response.RetryCount = attempt
 			return response, nil
@@ -132,22 +163,24 @@ func (p *OpenRouterProvider) Complete(ctx context.Context, req CompletionRequest
 				default:
 				}
 			}
-			return CompletionResponse{}, app.NewError(app.CategoryProvider, "canceled", "OpenRouter request canceled", ctx.Err())
+			return CompletionResponse{}, app.NewError(app.CategoryProvider, "canceled", "provider request canceled", ctx.Err())
 		case <-timer.C:
 		}
 	}
 	if lastErr != nil {
 		return CompletionResponse{}, lastErr
 	}
-	return CompletionResponse{}, app.NewError(app.CategoryProvider, "network", "OpenRouter request failed", nil)
+	return CompletionResponse{}, app.NewError(app.CategoryProvider, "network", "provider request failed", nil)
 }
 
-func (p *OpenRouterProvider) completeOnce(ctx context.Context, key, model string, body []byte) (CompletionResponse, bool, time.Duration, error) {
+func (p *OpenRouterProvider) completeOnce(ctx context.Context, key string, hasKey bool, model string, body []byte, onDelta func(string), onReasoning func(string), stream bool) (CompletionResponse, bool, time.Duration, error) {
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, p.BaseURL+"/chat/completions", bytes.NewReader(body))
 	if err != nil {
 		return CompletionResponse{}, false, 0, app.NewError(app.CategoryProvider, "request_build", err.Error(), err)
 	}
-	httpReq.Header.Set("Authorization", "Bearer "+key)
+	if hasKey {
+		httpReq.Header.Set("Authorization", "Bearer "+key)
+	}
 	httpReq.Header.Set("Content-Type", "application/json")
 	httpRes, err := p.client().Do(httpReq)
 	if err != nil {
@@ -157,7 +190,7 @@ func (p *OpenRouterProvider) completeOnce(ctx context.Context, key, model string
 	retryAfter := parseRetryAfter(httpRes.Header.Get("Retry-After"))
 	if httpRes.StatusCode == http.StatusUnauthorized || httpRes.StatusCode == http.StatusForbidden {
 		_, _ = io.Copy(io.Discard, httpRes.Body)
-		return CompletionResponse{}, false, 0, app.NewError(app.CategoryProvider, "auth", "OpenRouter authorization failed", nil)
+		return CompletionResponse{}, false, 0, app.NewError(app.CategoryProvider, "auth", "provider authorization failed", nil)
 	}
 	if httpRes.StatusCode == http.StatusNotFound {
 		_, _ = io.Copy(io.Discard, httpRes.Body)
@@ -165,12 +198,27 @@ func (p *OpenRouterProvider) completeOnce(ctx context.Context, key, model string
 	}
 	if httpRes.StatusCode == http.StatusTooManyRequests || httpRes.StatusCode >= 500 {
 		_, _ = io.Copy(io.Discard, httpRes.Body)
-		return CompletionResponse{}, true, retryAfter, app.NewError(app.CategoryProvider, "temporary_http", fmt.Sprintf("OpenRouter status %d", httpRes.StatusCode), nil)
+		return CompletionResponse{}, true, retryAfter, app.NewError(app.CategoryProvider, "temporary_http", fmt.Sprintf("provider status %d", httpRes.StatusCode), nil)
 	}
 	if httpRes.StatusCode >= 400 {
 		_, _ = io.Copy(io.Discard, httpRes.Body)
-		return CompletionResponse{}, false, 0, app.NewError(app.CategoryProvider, "http", fmt.Sprintf("OpenRouter status %d", httpRes.StatusCode), nil)
+		return CompletionResponse{}, false, 0, app.NewError(app.CategoryProvider, "http", fmt.Sprintf("provider status %d", httpRes.StatusCode), nil)
 	}
+	if stream && strings.Contains(strings.ToLower(httpRes.Header.Get("Content-Type")), "text/event-stream") {
+		response, emitted, err := decodeStreamingCompletion(httpRes.Body, model, onDelta, onReasoning)
+		if err != nil {
+			return CompletionResponse{}, !emitted, 0, err
+		}
+		return response, false, 0, nil
+	}
+	response, err := decodeBufferedCompletion(httpRes.Body, model)
+	if err != nil {
+		return CompletionResponse{}, false, 0, err
+	}
+	return response, false, 0, nil
+}
+
+func decodeBufferedCompletion(body io.Reader, model string) (CompletionResponse, error) {
 	var parsed struct {
 		ID      string `json:"id"`
 		Model   string `json:"model"`
@@ -181,14 +229,14 @@ func (p *OpenRouterProvider) completeOnce(ctx context.Context, key, model string
 			} `json:"message"`
 		} `json:"choices"`
 	}
-	if err := json.NewDecoder(io.LimitReader(httpRes.Body, maxCompletionResonseSize)).Decode(&parsed); err != nil {
+	if err := json.NewDecoder(io.LimitReader(body, maxCompletionResonseSize)).Decode(&parsed); err != nil {
 		if transportErr := providerTransportError(err); transportErr.Code != "network" {
-			return CompletionResponse{}, false, 0, transportErr
+			return CompletionResponse{}, transportErr
 		}
-		return CompletionResponse{}, false, 0, app.NewError(app.CategoryProvider, "malformed_response", err.Error(), err)
+		return CompletionResponse{}, app.NewError(app.CategoryProvider, "malformed_response", err.Error(), err)
 	}
 	if len(parsed.Choices) == 0 {
-		return CompletionResponse{}, false, 0, app.NewError(app.CategoryProvider, "malformed_response", "missing choices", nil)
+		return CompletionResponse{}, app.NewError(app.CategoryProvider, "malformed_response", "missing choices", nil)
 	}
 	responseModel := parsed.Model
 	if responseModel == "" {
@@ -197,7 +245,73 @@ func (p *OpenRouterProvider) completeOnce(ctx context.Context, key, model string
 	response := newAssistantMessage(parsed.Choices[0].Message.Content, responseModel, parsed.ID)
 	response.ToolCalls = append([]app.ChatToolCall(nil), parsed.Choices[0].Message.ToolCalls...)
 	response.Message.ToolCalls = append([]app.ChatToolCall(nil), response.ToolCalls...)
-	return response, false, 0, nil
+	return response, nil
+}
+
+func decodeStreamingCompletion(body io.Reader, model string, onDelta func(string), onReasoning func(string)) (CompletionResponse, bool, error) {
+	type streamChunk struct {
+		ID      string `json:"id"`
+		Model   string `json:"model"`
+		Choices []struct {
+			Delta struct {
+				Content   string `json:"content"`
+				Reasoning string `json:"reasoning"`
+			} `json:"delta"`
+		} `json:"choices"`
+		Error *struct {
+			Message string `json:"message"`
+		} `json:"error,omitempty"`
+	}
+
+	scanner := bufio.NewScanner(io.LimitReader(body, maxCompletionResonseSize))
+	scanner.Buffer(make([]byte, 64*1024), 1024*1024)
+	var content strings.Builder
+	responseID := ""
+	responseModel := model
+	emitted := false
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if line == "" || strings.HasPrefix(line, ":") {
+			continue
+		}
+		if !strings.HasPrefix(line, "data:") {
+			continue
+		}
+		data := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
+		if data == "[DONE]" {
+			break
+		}
+		var chunk streamChunk
+		if err := json.Unmarshal([]byte(data), &chunk); err != nil {
+			return CompletionResponse{}, emitted, app.NewError(app.CategoryProvider, "malformed_response", err.Error(), err)
+		}
+		if chunk.Error != nil {
+			return CompletionResponse{}, emitted, app.NewError(app.CategoryProvider, "http", chunk.Error.Message, nil)
+		}
+		if chunk.ID != "" {
+			responseID = chunk.ID
+		}
+		if chunk.Model != "" {
+			responseModel = chunk.Model
+		}
+		for _, choice := range chunk.Choices {
+			if choice.Delta.Reasoning != "" && onReasoning != nil {
+				onReasoning(choice.Delta.Reasoning)
+			}
+			if choice.Delta.Content == "" {
+				continue
+			}
+			content.WriteString(choice.Delta.Content)
+			emitted = true
+			if onDelta != nil {
+				onDelta(choice.Delta.Content)
+			}
+		}
+	}
+	if err := scanner.Err(); err != nil {
+		return CompletionResponse{}, emitted, providerTransportError(err)
+	}
+	return newAssistantMessage(content.String(), responseModel, responseID), emitted, nil
 }
 
 func parseRetryAfter(value string) time.Duration {
@@ -218,10 +332,10 @@ func parseRetryAfter(value string) time.Duration {
 
 func providerTransportError(err error) *app.Error {
 	if errors.Is(err, context.Canceled) {
-		return app.NewError(app.CategoryProvider, "canceled", "OpenRouter request canceled", err)
+		return app.NewError(app.CategoryProvider, "canceled", "provider request canceled", err)
 	}
 	if errors.Is(err, context.DeadlineExceeded) || os.IsTimeout(err) {
-		return app.NewError(app.CategoryProvider, "timeout", "OpenRouter request timed out", err)
+		return app.NewError(app.CategoryProvider, "timeout", "provider request timed out", err)
 	}
 	return app.NewError(app.CategoryProvider, "network", err.Error(), err)
 }
@@ -231,6 +345,54 @@ func (p *OpenRouterProvider) client() *http.Client {
 		return p.Client
 	}
 	return &http.Client{Timeout: defaultOpenRouterTimeout}
+}
+
+func (p *OpenRouterProvider) bearerToken() (string, bool, error) {
+	keyEnv := strings.TrimSpace(p.APIKeyEnv)
+	if keyEnv == "" {
+		keyEnv = "OPENROUTER_API_KEY"
+	}
+	key := os.Getenv(keyEnv)
+	if key != "" {
+		return key, true, nil
+	}
+	if p.APIKeyOptional {
+		return "", false, nil
+	}
+	return "", false, app.ErrorWithHint(app.CategoryProvider, "missing_api_key", keyEnv+" is required", "Set "+keyEnv+" in your shell before starting cw.", nil)
+}
+
+func IsLocalOllamaBaseURL(raw string) bool {
+	parsed, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || parsed.Host == "" {
+		return false
+	}
+	if parsed.Port() != "11434" {
+		return false
+	}
+	return isLoopbackProviderHost(parsed.Hostname())
+}
+
+func IsLocalOpenAICompatibleBaseURL(raw string) bool {
+	parsed, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || parsed.Host == "" {
+		return false
+	}
+	switch parsed.Port() {
+	case "11434", "1234", "8080":
+		return parsed.Scheme == "http" && isLoopbackProviderHost(parsed.Hostname())
+	default:
+		return false
+	}
+}
+
+func isLoopbackProviderHost(host string) bool {
+	host = strings.TrimSpace(strings.ToLower(host))
+	if host == "localhost" {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
 }
 
 func toOpenRouterMessages(messages []app.ChatMessage) []map[string]any {

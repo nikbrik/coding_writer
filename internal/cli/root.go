@@ -16,6 +16,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 
@@ -167,7 +168,7 @@ func newRootCommandForInvocation(opts *globalOptions, invocation string) *cobra.
 		cmd.Flags().BoolVar(&topChat.RenderPrompt, "render-prompt", false, "render prompt without provider call")
 		cmd.Flags().StringVar(&topChat.Verify, "verify", "", "run verification command and pass trusted evidence to validation")
 	}
-	cmd.AddCommand(initCommand(opts), chatCommand(opts), profilesCommand(opts), memoryCommand(opts), invariantsCommand(opts), taskCommand(opts), processCommand(opts), privacyCommand(opts), mcpCommand(opts))
+	cmd.AddCommand(initCommand(opts), chatCommand(opts), profilesCommand(opts), memoryCommand(opts), invariantsCommand(opts), taskCommand(opts), processCommand(opts), privacyCommand(opts), mcpCommand(opts), ollamaCommand(opts))
 	return cmd
 }
 
@@ -351,11 +352,11 @@ func (rt *runtime) attachProviderToProcess() *process.ProcessController {
 	provider := rt.ensureProvider()
 	pc.Provider = provider
 	pc.Classifier = rt.ensureClassifier()
-	if len(rt.Config.MCPServers) > 0 {
-		pc.ToolRunner = newAppMCPToolRunner(rt.Config.MCPServers)
-	} else {
-		pc.ToolRunner = nil
+	pc.TurnRouter = nil
+	if compatible, ok := provider.(*providers.OpenRouterProvider); ok && providers.IsLocalOllamaBaseURL(compatible.BaseURL) {
+		pc.TurnRouter = &process.TurnRouter{Provider: provider, Model: rt.Config.ActiveModel}
 	}
+	pc.ToolRunner = nil
 	if semanticValidationEnabled(provider) {
 		pc.PromptImprover = &process.PromptImprover{Provider: provider, Model: rt.Config.ActiveModel}
 		pc.AgentRunner = &process.AgentRunner{Provider: provider, Model: rt.Config.ActiveModel, Factory: process.NewStagePromptFactory(rt.PolicyRegistry)}
@@ -422,7 +423,9 @@ func chooseProvider(cfg app.AppConfig) providers.LLMProvider {
 		}
 		return fake
 	}
-	return providers.NewOpenRouterProvider(cfg.OpenRouterBaseURL)
+	apiKeyEnv := providerAPIKeyEnv(cfg.ActiveProviderID)
+	apiKeyOptional := cfg.ActiveProviderID == app.ProviderOllama || cfg.ActiveProviderID == app.ProviderLMStudio || cfg.ActiveProviderID == app.ProviderLlamaCPP
+	return providers.NewOpenAICompatibleProvider(cfg.OpenRouterBaseURL, apiKeyEnv, apiKeyOptional)
 }
 
 func semanticValidationEnabled(provider providers.LLMProvider) bool {
@@ -589,19 +592,52 @@ type chatResult struct {
 
 func runChatExchange(ctx context.Context, rt *runtime, sessionID, input string, renderOnly bool, requireMemoryProposal bool, verifyCommand string, ignoreCurrentTask ...bool) (chatResult, error) {
 	ignoreTask := len(ignoreCurrentTask) > 0 && ignoreCurrentTask[0]
+	return runChatExchangeWithDelta(ctx, rt, sessionID, input, renderOnly, requireMemoryProposal, verifyCommand, ignoreTask, nil, nil, nil)
+}
+
+func runChatExchangeWithDelta(ctx context.Context, rt *runtime, sessionID, input string, renderOnly bool, requireMemoryProposal bool, verifyCommand string, ignoreCurrentTask bool, onDelta func(string), onReasoning func(string), onStreamReset func()) (chatResult, error) {
 	if !renderOnly {
 		var result chatResult
-		err := withChatTurnLock(rt, sessionID, ignoreTask, func() error {
+		err := withChatTurnLock(rt, sessionID, ignoreCurrentTask, func() error {
 			var runErr error
-			result, runErr = runChatExchangeLocked(ctx, rt, sessionID, input, renderOnly, requireMemoryProposal, verifyCommand, ignoreTask)
+			result, runErr = runChatExchangeLocked(ctx, rt, sessionID, input, renderOnly, requireMemoryProposal, verifyCommand, ignoreCurrentTask, onDelta, onReasoning, onStreamReset)
 			return runErr
 		})
 		return result, err
 	}
-	return runChatExchangeLocked(ctx, rt, sessionID, input, renderOnly, requireMemoryProposal, verifyCommand, ignoreTask)
+	return runChatExchangeLocked(ctx, rt, sessionID, input, renderOnly, requireMemoryProposal, verifyCommand, ignoreCurrentTask, onDelta, onReasoning, onStreamReset)
 }
 
-func retrieveRAGForChat(ctx context.Context, rt *runtime, input string, renderOnly bool) (app.RAGContext, []string) {
+func withLLMCallAudit(ctx context.Context, rt *runtime, sessionID string) context.Context {
+	if rt == nil || rt.AuditStore == nil {
+		return ctx
+	}
+	var mu sync.Mutex
+	ordinal := 0
+	return providers.WithCompletionObserver(ctx, providers.CompletionObserver{OnDone: func(trace providers.CompletionTrace) {
+		mu.Lock()
+		ordinal++
+		currentOrdinal := ordinal
+		mu.Unlock()
+		success := trace.Successful
+		_ = rt.AuditStore.Save(process.ProcessAuditEvent{
+			ID:             app.NewID("audit"),
+			SessionID:      sessionID,
+			ActionKind:     process.ActionAnswerQuestion,
+			Decision:       "llm_call",
+			PromptPolicyID: "p0-process-controller-v1",
+			Model:          trace.Model,
+			LLMOrdinal:     currentOrdinal,
+			LLMPurpose:     string(trace.Purpose),
+			LLMAttempt:     trace.Attempt,
+			LLMDurationMS:  trace.Duration.Milliseconds(),
+			LLMSuccess:     &success,
+			CreatedAt:      trace.StartedAt.UTC(),
+		})
+	}})
+}
+
+func retrieveRAGForChat(ctx context.Context, rt *runtime, input, searchQuery string, renderOnly bool) (app.RAGContext, []string) {
 	if rt == nil || !rt.Config.RAG.Enabled || strings.TrimSpace(input) == "" {
 		return app.RAGContext{}, nil
 	}
@@ -624,7 +660,10 @@ func retrieveRAGForChat(ctx context.Context, rt *runtime, input string, renderOn
 		embedder = nil
 	}
 	settings := normalizeRAGSettings(rt.Config.RAG)
-	retrieval := enhancedRAGSearch(searchCtx, rt, store, workspaceRoot, input, embedder, settings, renderOnly)
+	if !settings.RewriteEnabled || strings.TrimSpace(searchQuery) == "" {
+		searchQuery = input
+	}
+	retrieval := enhancedRAGSearch(searchCtx, rt, store, workspaceRoot, input, searchQuery, embedder, settings, renderOnly)
 	if retrieval.Mode == rag.ModeSkipped && retrieval.Warning == "index missing" {
 		return app.RAGContext{Mode: rag.ModeSkipped, Strategy: rag.DefaultStrategy, Model: model, Warning: "RAG skipped: index missing"}, []string{"RAG skipped: index missing; next: /rag index"}
 	}
@@ -683,7 +722,8 @@ func retrieveRAGForChat(ctx context.Context, rt *runtime, input string, renderOn
 	return out, warnings
 }
 
-func runChatExchangeLocked(ctx context.Context, rt *runtime, sessionID, input string, renderOnly bool, requireMemoryProposal bool, verifyCommand string, ignoreCurrentTask bool) (chatResult, error) {
+func runChatExchangeLocked(ctx context.Context, rt *runtime, sessionID, input string, renderOnly bool, requireMemoryProposal bool, verifyCommand string, ignoreCurrentTask bool, onDelta func(string), onReasoning func(string), onStreamReset func()) (chatResult, error) {
+	turnStartedAt := time.Now().UTC()
 	if err := rt.preflightProcess(ctx, process.ExchangeInput{SessionID: sessionID, Input: input, RenderOnly: renderOnly, IgnoreCurrentTask: ignoreCurrentTask}); err != nil {
 		return chatResult{OK: false, SessionID: sessionID, Model: rt.Config.ActiveModel}, err
 	}
@@ -696,15 +736,35 @@ func runChatExchangeLocked(ctx context.Context, rt *runtime, sessionID, input st
 		}
 	}
 	pc := rt.ensureProcessController()
+	routeWarnings := []string{}
+	route := process.TurnRoute{}
 	if !renderOnly {
 		pc = rt.attachProviderToProcess()
+		ctx = withLLMCallAudit(ctx, rt, sessionID)
+		capabilities := process.TurnCapabilities{
+			RAGAvailable:      rt.Config.RAG.Enabled,
+			RAGRewriteEnabled: normalizeRAGSettings(rt.Config.RAG).RewriteEnabled,
+			Tools:             routerToolCapabilities(rt.Config.MCPServers),
+		}
+		preparedCtx, preparedRoute, warnings, prepErr := pc.PrepareTurn(ctx, process.ExchangeInput{SessionID: sessionID, Input: input, IgnoreCurrentTask: ignoreCurrentTask}, capabilities)
+		if prepErr != nil {
+			return chatResult{OK: false, SessionID: sessionID, Model: rt.Config.ActiveModel}, prepErr
+		}
+		ctx = preparedCtx
+		route = preparedRoute
+		routeWarnings = append(routeWarnings, warnings...)
+	}
+	routed := route.Workflow != ""
+	effectiveIgnoreTask := ignoreCurrentTask || routed && route.Workflow == process.TurnWorkflowChat
+	if routed {
+		pc.ToolRunner = selectedToolRunner(rt, route.Tools)
 	}
 	var currentTask app.TaskState
-	if !ignoreCurrentTask {
+	if !effectiveIgnoreTask {
 		currentTask, _ = rt.Tasks.Current()
 	}
 	autoVerifyCommand := ""
-	if strings.TrimSpace(verifyCommand) == "" {
+	if strings.TrimSpace(verifyCommand) == "" && (!routed || route.Workflow == process.TurnWorkflowTask) {
 		var autoErr error
 		autoVerifyCommand, autoErr = autoTrustedVerificationCommand(ctx, rt, sessionID, input, currentTask, renderOnly, pc.SemanticValidator)
 		if autoErr != nil {
@@ -716,10 +776,37 @@ func runChatExchangeLocked(ctx context.Context, rt *runtime, sessionID, input st
 	if err != nil {
 		return chatResult{OK: false, SessionID: sessionID, Model: rt.Config.ActiveModel}, err
 	}
-	ragContext, ragWarnings := retrieveRAGForChat(ctx, rt, input, renderOnly)
-	procResult, err := pc.RunExchange(ctx, process.ExchangeInput{SessionID: sessionID, Input: input, RenderOnly: renderOnly, RequireMemoryProposal: requireMemoryProposal, TrustedEvidence: trustedEvidence, RAGContext: ragContext, IgnoreCurrentTask: ignoreCurrentTask})
+	ragContext := app.RAGContext{}
+	ragWarnings := []string{}
+	if !routed || route.UseRAG {
+		searchQuery := input
+		if routed && route.UseRAG {
+			searchQuery = route.RAGQuery
+		}
+		ragContext, ragWarnings = retrieveRAGForChat(ctx, rt, input, searchQuery, renderOnly)
+	}
+	procInput := process.ExchangeInput{
+		SessionID: sessionID, Input: input, RenderOnly: renderOnly,
+		RequireMemoryProposal: requireMemoryProposal, TrustedEvidence: trustedEvidence,
+		RAGContext: ragContext, IgnoreCurrentTask: effectiveIgnoreTask,
+		OnDelta: onDelta, OnReasoning: onReasoning, OnStreamReset: onStreamReset,
+	}
+	if routed {
+		procInput.ActionKind = route.ActionKind
+		procInput.RouteAuthoritative = true
+		procInput.SkipSemanticIntent = true
+		procInput.ClassifyMemory = route.ClassifyMemory
+		procInput.EnableTaskMemory = route.Workflow == process.TurnWorkflowTask && route.ClassifyMemory
+		if route.Workflow == process.TurnWorkflowChat {
+			procInput.SkipPromptImprovement = true
+			procInput.SkipInputInvariants = true
+			procInput.MinimalValidation = true
+		}
+	}
+	procResult, err := pc.RunExchange(ctx, procInput)
 	result := chatResult{OK: true, SessionID: sessionID, Model: rt.Config.ActiveModel, RenderedPromptID: app.NewID("prompt")}
 	result.RAGContext = ragContext
+	result.Warnings = append(result.Warnings, routeWarnings...)
 	result.Warnings = append(result.Warnings, ragWarnings...)
 	if procResult != nil {
 		result.Answer = procResult.Answer
@@ -743,7 +830,7 @@ func runChatExchangeLocked(ctx context.Context, rt *runtime, sessionID, input st
 	}
 	if err != nil {
 		result.OK = false
-		if !ignoreCurrentTask {
+		if !effectiveIgnoreTask {
 			if task, taskErr := rt.Tasks.Current(); taskErr == nil {
 				result.Task = &task
 			}
@@ -752,7 +839,7 @@ func runChatExchangeLocked(ctx context.Context, rt *runtime, sessionID, input st
 	}
 	if postResult, postCommand, postErr := runPostApprovalTrustedVerification(ctx, rt, pc, sessionID, renderOnly, procResult); postErr != nil {
 		result.OK = false
-		if !ignoreCurrentTask {
+		if !effectiveIgnoreTask {
 			if task, taskErr := rt.Tasks.Current(); taskErr == nil {
 				result.Task = &task
 			}
@@ -774,12 +861,12 @@ func runChatExchangeLocked(ctx context.Context, rt *runtime, sessionID, input st
 			result.Warnings = append(result.Warnings, "auto verification: "+postCommand)
 		}
 	}
-	if !ignoreCurrentTask {
+	if !effectiveIgnoreTask {
 		if task, taskErr := rt.Tasks.Current(); taskErr == nil {
 			result.Task = &task
 		}
 	}
-	result.AuditEvents = chatAuditEvents(rt.StorageDir, sessionID, result.Task)
+	result.AuditEvents = chatAuditEventsSince(rt.StorageDir, sessionID, result.Task, turnStartedAt)
 	return result, nil
 }
 
@@ -822,7 +909,7 @@ func dropExecutionAutoContinueWarnings(warnings []string) []string {
 	return out
 }
 
-func chatAuditEvents(storageDir, sessionID string, task *app.TaskState) []process.ProcessAuditEvent {
+func chatAuditEventsSince(storageDir, sessionID string, task *app.TaskState, since time.Time) []process.ProcessAuditEvent {
 	if strings.TrimSpace(storageDir) == "" || strings.TrimSpace(sessionID) == "" {
 		return nil
 	}
@@ -834,6 +921,9 @@ func chatAuditEvents(storageDir, sessionID string, task *app.TaskState) []proces
 	out := []process.ProcessAuditEvent{}
 	for _, event := range events {
 		if event.SessionID != sessionID {
+			continue
+		}
+		if !since.IsZero() && event.CreatedAt.Before(since) {
 			continue
 		}
 		if taskID != "" && event.TaskID != "" && event.TaskID != taskID {
@@ -1503,10 +1593,11 @@ type slashContextResult struct {
 }
 
 type slashPicker struct {
-	Kind     string
-	Sessions []memory.SessionSummary
-	Tasks    []tasks.TaskSummary
-	Profiles []app.UserProfile
+	Kind      string
+	Sessions  []memory.SessionSummary
+	Tasks     []tasks.TaskSummary
+	Profiles  []app.UserProfile
+	Providers []providerPreset
 }
 
 func startAPIProgress(diag io.Writer, enabled bool) func() {
@@ -2339,6 +2430,9 @@ func mcpAddCommand(opts *globalOptions) *cobra.Command {
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, argv []string) error {
 			name := strings.TrimSpace(argv[0])
+			if autoApprove {
+				approval = mcpToolApprovalAuto
+			}
 			rt, err := newRuntime(cmd.Context(), opts)
 			if err != nil {
 				return err
@@ -3788,7 +3882,7 @@ func normalizeRAGSettings(cfg app.RAGConfig) ragRetrievalSettings {
 	if cfg.RewriteEnabled != nil {
 		rewriteEnabled = *cfg.RewriteEnabled
 	}
-	rerankEnabled := true
+	rerankEnabled := false
 	if cfg.RerankEnabled != nil {
 		rerankEnabled = *cfg.RerankEnabled
 	}
@@ -4526,6 +4620,11 @@ func ragSearchText(ctx context.Context, rt *runtime, query, mode string) (string
 	}
 	searchCtx, cancel := context.WithTimeout(ctx, searchTimeout)
 	defer cancel()
+	searchQuery := query
+	if settings.RewriteEnabled && mode != "raw" {
+		rewrite := rewriteRAGQuery(searchCtx, rt, query, false)
+		searchQuery = firstNonEmpty(rewrite.RewrittenQuery, query)
+	}
 	if mode == "compare" {
 		raw, rawErr := store.SearchWithOptions(searchCtx, rag.SearchOptions{
 			WorkspaceRoot: workspaceRoot,
@@ -4539,7 +4638,7 @@ func ragSearchText(ctx context.Context, rt *runtime, query, mode string) (string
 		if rawErr != nil {
 			return strings.Join([]string{"RAG search", "mode: skipped", "warning: index missing", "next: /rag index"}, "\n"), nil
 		}
-		enhanced := enhancedRAGSearch(searchCtx, rt, store, workspaceRoot, query, embedder, settings, false)
+		enhanced := enhancedRAGSearch(searchCtx, rt, store, workspaceRoot, query, searchQuery, embedder, settings, false)
 		return renderRAGCompare(raw, enhanced), nil
 	}
 	raw := mode == "raw"
@@ -4555,7 +4654,7 @@ func ragSearchText(ctx context.Context, rt *runtime, query, mode string) (string
 			Raw:           true,
 		})
 	} else {
-		result = enhancedRAGSearch(searchCtx, rt, store, workspaceRoot, query, embedder, settings, false)
+		result = enhancedRAGSearch(searchCtx, rt, store, workspaceRoot, query, searchQuery, embedder, settings, false)
 	}
 	if err != nil {
 		return strings.Join([]string{"RAG search", "mode: skipped", "warning: index missing", "next: /rag index"}, "\n"), nil
@@ -4598,13 +4697,16 @@ func ragQuotePreview(text string) string {
 	return strconv.Quote(normalized)
 }
 
-func enhancedRAGSearch(ctx context.Context, rt *runtime, store rag.Store, workspaceRoot, query string, embedder rag.Embedder, settings ragRetrievalSettings, renderOnly bool) rag.RetrievalContext {
-	rewrite := rewriteRAGQuery(ctx, rt, query, renderOnly)
+func enhancedRAGSearch(ctx context.Context, rt *runtime, store rag.Store, workspaceRoot, query, searchQuery string, embedder rag.Embedder, settings ragRetrievalSettings, renderOnly bool) rag.RetrievalContext {
+	rewrite := rag.RewriteMetadata{Enabled: settings.RewriteEnabled, OriginalQuery: query, RewrittenQuery: searchQuery, Mode: "original"}
+	if strings.TrimSpace(searchQuery) != strings.TrimSpace(query) {
+		rewrite.Mode = "router"
+	}
 	result, err := store.SearchWithOptions(ctx, rag.SearchOptions{
 		WorkspaceRoot: workspaceRoot,
 		Strategy:      rag.DefaultStrategy,
 		Query:         query,
-		SearchQuery:   firstNonEmpty(rewrite.RewrittenQuery, query),
+		SearchQuery:   firstNonEmpty(searchQuery, query),
 		Embedder:      embedder,
 		TopKBefore:    settings.TopKBefore,
 		TopKAfter:     settings.TopKAfter,
@@ -5103,6 +5205,18 @@ func handleSlashResult(ctx context.Context, diag io.Writer, rt *runtime, session
 			return slashContextResult{Output: blocked, PendingBlocked: blocked}, nil
 		}
 		return handleProfileSlashResult(rt, parts)
+	case "/provider":
+		if blocked := pendingContextBlock(ctx, rt, sessionID); blocked != "" {
+			return slashContextResult{Output: blocked, PendingBlocked: blocked}, nil
+		}
+		if len(parts) == 1 {
+			return slashContextResult{ActiveConfig: &rt.Config, Picker: &slashPicker{Kind: "providers", Providers: providerPresets()}, Output: providerListText(rt.Config.ActiveProviderID)}, nil
+		}
+		cfg, err := setActiveProvider(rt, diag, parts[1])
+		if err != nil {
+			return slashContextResult{}, err
+		}
+		return slashContextResult{ActiveConfig: &cfg, Output: providerListText(cfg.ActiveProviderID)}, nil
 	case "/mcp":
 		return handleMCPSlashResult(ctx, rt, parts)
 	case "/rag":
@@ -5275,6 +5389,11 @@ Profile/long:
   /profile                     list profiles
   /profile <id>                switch profile / long context
   /profile create <id>         create profile with safe defaults
+Providers/models:
+  /provider                    list provider presets
+  /provider <id>               switch provider: openrouter, openai, ollama, lmstudio, llamacpp
+  /model                       open model picker
+  /model <id>                  set active model
 MCP:
   /mcp                         list configured MCP servers
   /mcp add <name> --command <cmd> [--arg <arg>] [--allow-tool <name>] [--auto-approve]
@@ -5295,7 +5414,6 @@ RAG:
   /rag delete                  remove local RAG stack after approval
   /rag on|off                  enable or disable automatic RAG context
 Utility:
-  /model <id>                  set active model
   /memory <short|work|long>    list memory layer
   /memory propose              propose memory from latest exchange
   /memory apply ...            apply pending memory proposal
@@ -5392,6 +5510,9 @@ func handleSlashLegacy(ctx context.Context, out io.Writer, diag io.Writer, rt *r
 		return true, nil
 	case "/help":
 		help := `Slash commands:
+  /provider                      list provider presets
+  /provider <id>                 switch provider: openrouter, openai, ollama, lmstudio, llamacpp
+  /model                         open model picker
   /model <id>                    set active model
   /profile [id|create <id>]      show/set/create active profile
   /task start <title>            start a task
@@ -5981,22 +6102,19 @@ func providerDisclosureText(host string) string {
 	if host == "" {
 		host = app.DefaultOpenRouterBaseURL
 	}
-	return fmt.Sprintf("Provider disclosure: rendered prompt, active profile, task state, selected memory, latest exchange, classifier payload, and semantic validation payload may be sent to %s. OPENROUTER_API_KEY is read from env and never persisted.\n", host)
+	if providers.IsLocalOpenAICompatibleBaseURL(host) {
+		return fmt.Sprintf("Local provider disclosure: prompts, active profile, task state, selected memory, latest exchange, classifier payload, and semantic validation payload are sent to local OpenAI-compatible provider at %s. API key is not required and never persisted.\n", host)
+	}
+	return fmt.Sprintf("Provider disclosure: rendered prompt, active profile, task state, selected memory, latest exchange, classifier payload, and semantic validation payload may be sent to %s. Provider API key is read from env and never persisted.\n", host)
 }
 
 func validateModelSyntax(model string) error {
-	if err := validateModelBasic(model); err != nil {
-		return err
-	}
-	if !strings.Contains(model, "/") {
-		return app.ErrorWithHint(app.CategoryValidation, "invalid_model", "invalid model id", "model id must be in provider/model format, e.g. openai/gpt-4.1-mini", nil)
-	}
-	return nil
+	return validateModelBasic(model)
 }
 
 func validateModelBasic(model string) error {
 	if strings.TrimSpace(model) == "" || strings.ContainsAny(model, " \t\n\r") || len(model) > 200 {
-		return app.ErrorWithHint(app.CategoryValidation, "invalid_model", "invalid model id", "model id must be in provider/model format, e.g. openai/gpt-4.1-mini", nil)
+		return app.ErrorWithHint(app.CategoryValidation, "invalid_model", "invalid model id", "model id examples: openai/gpt-4.1-mini, gpt-4.1-mini, qwen3.5:9b", nil)
 	}
 	return nil
 }
@@ -6033,6 +6151,7 @@ func setActiveModel(ctx context.Context, rt *runtime, diag io.Writer, model stri
 	if err := validateModelID(ctx, rt.ensureProvider(), model); err != nil {
 		return rt.Config, err
 	}
+	runtimeConfig := rt.Config
 	cfg, err := rt.ConfigMgr.Update(func(cfg *app.AppConfig) error {
 		cfg.ActiveModel = model
 		cfg.MemoryModel = model
@@ -6041,6 +6160,7 @@ func setActiveModel(ctx context.Context, rt *runtime, diag io.Writer, model stri
 	if err != nil {
 		return rt.Config, err
 	}
+	preserveRuntimeOnlyConfigFields(&cfg, runtimeConfig)
 	rt.Config = cfg
 	if rt.Process != nil {
 		rt.Process.Model = cfg.ActiveModel
@@ -7042,6 +7162,9 @@ func processAuditText(events []process.ProcessAuditEvent) string {
 		}
 		if e.TransitionFrom != "" || e.TransitionTo != "" {
 			b.WriteString(fmt.Sprintf(" transition=%s->%s", e.TransitionFrom, e.TransitionTo))
+		}
+		if e.Decision == "llm_call" {
+			b.WriteString(fmt.Sprintf(" llm=%d purpose=%s attempt=%d duration_ms=%d success=%t", e.LLMOrdinal, e.LLMPurpose, e.LLMAttempt, e.LLMDurationMS, e.LLMSuccess != nil && *e.LLMSuccess))
 		}
 		b.WriteByte('\n')
 	}

@@ -3,6 +3,7 @@ package rag
 import (
 	"context"
 	"fmt"
+	"strings"
 	"time"
 )
 
@@ -61,7 +62,7 @@ func embedChunks(ctx context.Context, chunks []Chunk, embedder Embedder, now tim
 		}
 		texts := make([]string, 0, end-start)
 		for _, ch := range chunks[start:end] {
-			texts = append(texts, ch.Text)
+			texts = append(texts, embeddingText(ch))
 		}
 		vectors, err := embedder.Embed(ctx, texts)
 		if err != nil {
@@ -90,6 +91,15 @@ func embedChunks(ctx context.Context, chunks []Chunk, embedder Embedder, now tim
 		}
 	}
 	return out, nil
+}
+
+func embeddingText(chunk Chunk) string {
+	metadata := []string{
+		"path: " + strings.TrimSpace(chunk.Path),
+		"title: " + strings.TrimSpace(chunk.Title),
+		"section: " + strings.TrimSpace(chunk.Section),
+	}
+	return strings.Join(metadata, "\n") + "\n\n" + chunk.Text
 }
 
 func BuildReport(docs []Document, fixed, structural []Chunk, overlap int) Report {

@@ -18,6 +18,7 @@ func (c *ProcessController) validateRAGAnswerGrounding(ctx context.Context, sess
 	if sections == nil {
 		return []string{"rag_citation:internal_parser_missing"}
 	}
+	selectedChunks := ragChunksForSources(input.RAGContext.Chunks, sections.Sources)
 	_ = c.saveAudit(sessionID, task, parsed.Stage, parsed.ActionKind, "rag_citations_pass", nil, "", "", c.Model, auditReason(fmt.Sprintf("sources=%d quotes=%d", len(sections.Sources), len(sections.Quotes))))
 	if c.SemanticValidator == nil {
 		return []string{"rag_grounding:validator_unavailable: separate LLM grounding validator is required"}
@@ -28,7 +29,7 @@ func (c *ProcessController) validateRAGAnswerGrounding(ctx context.Context, sess
 		Answer:          parsed.Raw,
 		Sources:         sections.Sources,
 		Quotes:          sections.Quotes,
-		Chunks:          input.RAGContext.Chunks,
+		Chunks:          selectedChunks,
 		UnknownRequired: input.RAGContext.UnknownRequired,
 		UnknownReason:   input.RAGContext.UnknownReason,
 	})
@@ -40,4 +41,23 @@ func (c *ProcessController) validateRAGAnswerGrounding(ctx context.Context, sess
 		_ = c.saveAudit(sessionID, task, parsed.Stage, parsed.ActionKind, "rag_grounding_pass", nil, "", "", c.Model, auditReason("llm pass"))
 	}
 	return errs
+}
+
+func ragChunksForSources(chunks []app.RAGChunk, sources []RAGAnswerSource) []app.RAGChunk {
+	byID := make(map[string]app.RAGChunk, len(chunks))
+	for _, chunk := range chunks {
+		byID[chunk.ChunkID] = chunk
+	}
+	out := make([]app.RAGChunk, 0, len(sources))
+	seen := make(map[string]bool, len(sources))
+	for _, source := range sources {
+		if seen[source.ChunkID] {
+			continue
+		}
+		if chunk, ok := byID[source.ChunkID]; ok {
+			out = append(out, chunk)
+			seen[source.ChunkID] = true
+		}
+	}
+	return out
 }

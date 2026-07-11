@@ -64,6 +64,11 @@ type ChatRequest struct {
 	RequireMemoryProposal bool
 	VerifyCommand         string
 	IgnoreCurrentTask     bool
+	OnDelta               func(string)
+	OnReasoning           func(string)
+	OnModelCallStart      func(string)
+	OnModelCallDone       func(string)
+	OnStreamReset         func()
 }
 
 type ChatResponse struct {
@@ -108,10 +113,11 @@ type RAGPendingAction struct {
 }
 
 type PickerPayload struct {
-	Kind     string
-	Sessions []SessionSummary
-	Tasks    []TaskSummary
-	Profiles []ProfileSummary
+	Kind      string
+	Sessions  []SessionSummary
+	Tasks     []TaskSummary
+	Profiles  []ProfileSummary
+	Providers []ProviderSummary
 }
 
 type SessionSummary struct {
@@ -136,6 +142,17 @@ type ProfileSummary struct {
 	ID          string
 	DisplayName string
 	Active      bool
+}
+
+type ProviderSummary struct {
+	ID           string
+	Label        string
+	BaseURL      string
+	APIKeyEnv    string
+	DefaultModel string
+	Detail       string
+	Local        bool
+	Active       bool
 }
 
 type MemoryApplyRequest struct {

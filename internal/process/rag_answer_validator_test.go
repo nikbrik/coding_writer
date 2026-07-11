@@ -8,6 +8,67 @@ import (
 	"github.com/nikbrik/coding_writer/internal/rag"
 )
 
+func TestRenderRAGAnswerDraftBuildsCanonicalMarkdownFromSelectedChunks(t *testing.T) {
+	ctx := app.RAGContext{Mode: rag.ModeSemantic, Chunks: []app.RAGChunk{
+		{Source: "workspace", Path: "VERSION", Section: "VERSION", ChunkID: "chunk-version", Text: "0.16.0", Score: 0.91},
+		{Source: "workspace", Path: "README.md", Section: "Intro", ChunkID: "chunk-readme", Text: "Unrelated introduction.", Score: 0.80},
+	}}
+	rendered, draft, errs := RenderRAGAnswerDraft(`{"answer":"Версия приложения — 0.16.0.","used_chunk_ids":["chunk-version"]}`, ctx)
+	if len(errs) != 0 {
+		t.Fatalf("structured RAG draft rejected: %+v", errs)
+	}
+	if draft == nil || len(draft.UsedChunkIDs) != 1 || draft.UsedChunkIDs[0] != "chunk-version" {
+		t.Fatalf("unexpected draft: %+v", draft)
+	}
+	for _, want := range []string{"## Ответ", "Версия приложения — 0.16.0.", `path="VERSION"`, `chunk_id="chunk-version"`, `quote="0.16.0"`} {
+		if !strings.Contains(rendered, want) {
+			t.Fatalf("rendered RAG answer missing %q:\n%s", want, rendered)
+		}
+	}
+	if strings.Contains(rendered, "chunk-readme") {
+		t.Fatalf("unselected chunk leaked into rendered citations:\n%s", rendered)
+	}
+	if citationErrs, _ := ValidateRAGAnswerCitations(rendered, ctx); len(citationErrs) != 0 {
+		t.Fatalf("app-rendered citations must validate: %+v\n%s", citationErrs, rendered)
+	}
+}
+
+func TestRenderRAGAnswerDraftRejectsInvalidEvidenceReferences(t *testing.T) {
+	ctx := app.RAGContext{Mode: rag.ModeSemantic, Chunks: []app.RAGChunk{{
+		Source: "workspace", Path: "VERSION", Section: "VERSION", ChunkID: "chunk-version", Text: "0.16.0", Score: 0.91,
+	}}}
+	tests := []struct {
+		name string
+		raw  string
+		code string
+	}{
+		{name: "unknown field", raw: `{"answer":"0.16.0","used_chunk_ids":["chunk-version"],"sources":[]}`, code: "rag_draft:invalid_json"},
+		{name: "missing answer", raw: `{"answer":"","used_chunk_ids":["chunk-version"]}`, code: "rag_draft:missing_answer"},
+		{name: "no evidence", raw: `{"answer":"0.16.0","used_chunk_ids":[]}`, code: "rag_draft:no_used_chunks"},
+		{name: "unknown id", raw: `{"answer":"0.16.0","used_chunk_ids":["missing"]}`, code: "rag_draft:unknown_chunk_id"},
+		{name: "duplicate id", raw: `{"answer":"0.16.0","used_chunk_ids":["chunk-version","chunk-version"]}`, code: "rag_draft:duplicate_chunk_id"},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			_, _, errs := RenderRAGAnswerDraft(test.raw, ctx)
+			if !containsRAGError(errs, test.code) {
+				t.Fatalf("expected %s, got %+v", test.code, errs)
+			}
+		})
+	}
+}
+
+func TestRAGGroundingReceivesOnlySelectedChunks(t *testing.T) {
+	chunks := []app.RAGChunk{
+		{ChunkID: "chunk-selected", Text: "selected"},
+		{ChunkID: "chunk-unselected", Text: "unselected"},
+	}
+	selected := ragChunksForSources(chunks, []RAGAnswerSource{{ChunkID: "chunk-selected"}, {ChunkID: "chunk-selected"}})
+	if len(selected) != 1 || selected[0].ChunkID != "chunk-selected" {
+		t.Fatalf("grounding received wrong chunks: %+v", selected)
+	}
+}
+
 func TestValidateRAGAnswerCitationsAcceptsExactQuotes(t *testing.T) {
 	ctx := app.RAGContext{
 		Mode: rag.ModeSemantic,

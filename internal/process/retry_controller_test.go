@@ -38,11 +38,25 @@ func TestRetryCorrectionPromptForPrematureValidation(t *testing.T) {
 	}
 }
 
-func TestRetryCorrectionPromptForRAGCitationsUsesExactSyntax(t *testing.T) {
+func TestRetryCorrectionPromptForRAGUsesStructuredDraft(t *testing.T) {
 	prompt := NewRetryController().CorrectionPrompt([]string{"rag_citation:source_missing_required_field"})
-	for _, want := range []string{`source="workspace" path="internal/file.go" section="Section" chunk_id="chunk-id" score=0.82`, `chunk_id="chunk-id" quote="exact copied text"`, "citation_line", "quote_line_hint", "Copy chunk_id exactly", "short contiguous substring", "do not paraphrase", "specific service/entity/policy", "информация отсутствует", "Do not use Markdown links"} {
+	for _, want := range []string{"strict JSON object", "answer", "used_chunk_ids", "one to three exact chunk_id", "Do not return Markdown", "Do not invent, shorten, translate, or alter chunk IDs"} {
 		if !strings.Contains(prompt, want) {
 			t.Fatalf("missing RAG correction guidance %q:\n%s", want, prompt)
+		}
+	}
+	for _, forbidden := range []string{`chunk_id="chunk-id"`, "citation_line", "quote_line_hint"} {
+		if strings.Contains(prompt, forbidden) {
+			t.Fatalf("RAG correction prompt contains misleading placeholder %q:\n%s", forbidden, prompt)
+		}
+	}
+}
+
+func TestRetryCorrectionPromptForRuntimeGroundingUsesTrustedCatalog(t *testing.T) {
+	prompt := NewRetryController().CorrectionPrompt([]string{"runtime_grounding:unsupported_query"})
+	for _, want := range []string{"cw__provider_info evidence", "methods", "query parameters", "required headers", "Configuration is not live status"} {
+		if !strings.Contains(prompt, want) {
+			t.Fatalf("missing runtime grounding guidance %q:\n%s", want, prompt)
 		}
 	}
 }

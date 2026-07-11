@@ -43,6 +43,28 @@ func moveRuntimeTaskToDone(t *testing.T, rt *runtime) app.TaskState {
 	return state
 }
 
+func TestChatAuditEventsSinceReturnsOnlyCurrentTurn(t *testing.T) {
+	storageDir := t.TempDir()
+	store := process.NewAuditStore(storageDir)
+	before := time.Date(2026, 7, 11, 12, 0, 0, 0, time.UTC)
+	turnStartedAt := before.Add(time.Second)
+	for _, event := range []process.ProcessAuditEvent{
+		{SessionID: "session_current", Decision: "llm_call", CreatedAt: before},
+		{SessionID: "session_other", Decision: "llm_call", CreatedAt: turnStartedAt.Add(time.Second)},
+		{SessionID: "session_current", Decision: "turn_route_accepted", CreatedAt: turnStartedAt.Add(time.Second)},
+		{SessionID: "session_current", Decision: "accepted", CreatedAt: turnStartedAt.Add(2 * time.Second)},
+	} {
+		if err := store.Save(event); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	events := chatAuditEventsSince(storageDir, "session_current", nil, turnStartedAt)
+	if len(events) != 2 || events[0].Decision != "turn_route_accepted" || events[1].Decision != "accepted" {
+		t.Fatalf("expected only current-turn audit events, got %#v", events)
+	}
+}
+
 type blockingChatProvider struct {
 	started chan struct{}
 	release chan struct{}
@@ -588,7 +610,7 @@ func TestRAGSearchRawCompareAndSettings(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{"RAG settings", "rewrite: on", "rerank: on", "top_k_before:"} {
+	for _, want := range []string{"RAG settings", "rewrite: on", "rerank: off", "top_k_before:"} {
 		if !strings.Contains(settings.Output, want) {
 			t.Fatalf("settings output missing %q:\n%s", want, settings.Output)
 		}
@@ -648,9 +670,23 @@ func TestRetrieveRAGForChatUsesEnhancedMetadata(t *testing.T) {
 	newRAGEmbedder = func(model string) rag.Embedder { return fakeRAGEmbedder{model: model} }
 	t.Cleanup(func() { newRAGEmbedder = oldEmbedder })
 
-	ctx, warnings := retrieveRAGForChat(context.Background(), rt, "где проверки", false)
+	ctx, warnings := retrieveRAGForChat(context.Background(), rt, "где проверки", "trusted verification", false)
 	if ctx.SearchQuery == "" || ctx.TopKBefore == 0 || ctx.Reranker == "" {
 		t.Fatalf("expected enhanced RAG metadata: ctx=%+v warnings=%v", ctx, warnings)
+	}
+	if ctx.SearchQuery != "trusted verification" {
+		t.Fatalf("router query was not used: %+v", ctx)
+	}
+	calls := rt.Provider.(*providers.FakeProvider).SnapshotCalls()
+	for _, call := range calls {
+		for _, message := range call.Messages {
+			if strings.Contains(message.Content, "rewrite user questions into search queries") {
+				t.Fatalf("automatic RAG retrieval performed a separate rewrite call: %+v", call)
+			}
+		}
+	}
+	if len(calls) != 0 {
+		t.Fatalf("reranker must stay off unless rerank_enabled=true: %+v", calls)
 	}
 }
 
@@ -880,7 +916,7 @@ func TestRetrieveRAGForChatWarnsOnStaleIndex(t *testing.T) {
 	newRAGEmbedder = func(model string) rag.Embedder { return fakeRAGEmbedder{model: model} }
 	t.Cleanup(func() { newRAGEmbedder = oldEmbedder })
 
-	ctx, warnings := retrieveRAGForChat(context.Background(), rt, "embedding search", false)
+	ctx, warnings := retrieveRAGForChat(context.Background(), rt, "embedding search", "embedding search", false)
 	if !strings.Contains(ctx.Warning, "stale index") {
 		t.Fatalf("RAG context should warn about stale index: %+v", ctx)
 	}
@@ -1128,19 +1164,29 @@ func TestMCPRemoveCommandRemovesConfiguredServer(t *testing.T) {
 	var addOut bytes.Buffer
 	add.SetOut(&addOut)
 	add.SetErr(io.Discard)
-	add.SetArgs([]string{"mcp", "add", "github-api", "--command", "python3", "--arg", "/tmp/server.py", "--allow-tool", "github_repo_info", "--auto-approve"})
+	add.SetArgs([]string{"--storage-dir", storageDir, "mcp", "add", "github-api", "--command", "python3", "--arg", "/tmp/server.py", "--allow-tool", "github_repo_info", "--auto-approve"})
 	if err := add.Execute(); err != nil {
 		t.Fatal(err)
 	}
 	if !strings.Contains(addOut.String(), "mcp server registered: github-api") {
 		t.Fatalf("unexpected add output: %s", addOut.String())
 	}
+	loaded, err := app.NewConfigManager(storageDir).Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(loaded.MCPServers) != 1 || len(loaded.MCPServers[0].Tools) != 1 {
+		t.Fatalf("MCP server was not persisted: %+v", loaded.MCPServers)
+	}
+	if got := normalizeMCPToolConfig(loaded.MCPServers[0].Tools[0]).Approval; got != mcpToolApprovalAuto {
+		t.Fatalf("--auto-approve persisted approval=%q, want auto", got)
+	}
 
 	remove := newRootCommandForInvocation(&globalOptions{StorageDir: storageDir, Model: "fake/model"}, "cw")
 	var removeOut bytes.Buffer
 	remove.SetOut(&removeOut)
 	remove.SetErr(io.Discard)
-	remove.SetArgs([]string{"mcp", "remove", "github-api"})
+	remove.SetArgs([]string{"--storage-dir", storageDir, "mcp", "remove", "github-api"})
 	if err := remove.Execute(); err != nil {
 		t.Fatal(err)
 	}
@@ -1151,7 +1197,7 @@ func TestMCPRemoveCommandRemovesConfiguredServer(t *testing.T) {
 	removeAgain := newRootCommandForInvocation(&globalOptions{StorageDir: storageDir, Model: "fake/model"}, "cw")
 	removeAgain.SetOut(io.Discard)
 	removeAgain.SetErr(io.Discard)
-	removeAgain.SetArgs([]string{"mcp", "remove", "github-api"})
+	removeAgain.SetArgs([]string{"--storage-dir", storageDir, "mcp", "remove", "github-api"})
 	if err := removeAgain.Execute(); app.AsError(err).Code != "mcp_server_missing" {
 		t.Fatalf("expected mcp_server_missing after remove, got %v", err)
 	}
@@ -1290,6 +1336,68 @@ func TestAppMCPToolRunnerSkipsBrokenServerWhenAnotherServerWorks(t *testing.T) {
 	}
 	if len(tools) != 1 || tools[0].Function.Name != "github_api__github_repo_info" {
 		t.Fatalf("expected working server tool despite stale server, got %+v", tools)
+	}
+}
+
+func TestAppMCPToolRunnerStartsOnlyRouterSelectedServer(t *testing.T) {
+	t.Setenv("GO_WANT_MCP_WATCH_HELPER", "1")
+	servers := []app.MCPServerConfig{
+		{
+			Name: "must-not-start", Command: filepath.Join(t.TempDir(), "missing-server"), Enabled: true,
+			Tools: []app.MCPToolConfig{{Name: "wrong_tool", Approval: "auto", Permission: "read"}},
+		},
+		{
+			Name: "github-api", Command: os.Args[0], Args: []string{"-test.run=^TestMCPWatchHelperProcess$"},
+			EnvKeys: []string{"GO_WANT_MCP_WATCH_HELPER"}, Enabled: true,
+			Tools: []app.MCPToolConfig{{Name: "github_repo_info", Approval: "auto", Permission: "read"}},
+		},
+	}
+	runner := newAppMCPToolRunner(servers, []string{"github_api__github_repo_info"})
+	tools, err := runner.Tools(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(tools) != 1 || tools[0].Function.Name != "github_api__github_repo_info" {
+		t.Fatalf("unexpected selected tools: %+v", tools)
+	}
+
+	empty := newAppMCPToolRunner(servers, []string{})
+	tools, err = empty.Tools(context.Background())
+	if err != nil || len(tools) != 0 {
+		t.Fatalf("empty route must not start servers or expose tools: tools=%+v err=%v", tools, err)
+	}
+}
+
+func TestRouterToolCapabilitiesIncludeOnlyAutoApprovedTools(t *testing.T) {
+	tools := routerToolCapabilities([]app.MCPServerConfig{{
+		Name: "github-api", Enabled: true,
+		Tools: []app.MCPToolConfig{
+			{Name: "search", Approval: "auto", Permission: "read"},
+			{Name: "delete", Approval: "ask", Permission: "write"},
+		},
+	}})
+	if len(tools) != 2 || tools[0].Name != process.ProviderInfoToolName || tools[1].Name != "github_api__search" {
+		t.Fatalf("router catalog must contain only auto tools: %+v", tools)
+	}
+}
+
+func TestLLMCallAuditCountsEveryCompletion(t *testing.T) {
+	dir := t.TempDir()
+	rt := &runtime{AuditStore: process.NewAuditStore(dir)}
+	ctx := withLLMCallAudit(context.Background(), rt, "trace_session")
+	fake := providers.NewFakeProvider()
+	if _, err := fake.Complete(ctx, providers.CompletionRequest{Purpose: providers.PurposeRouter, Model: "fake/model", TraceAttempt: 2}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fake.Complete(ctx, providers.CompletionRequest{Purpose: providers.PurposeChat, Model: "fake/model"}); err != nil {
+		t.Fatal(err)
+	}
+	events, err := rt.AuditStore.Latest(10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(events) != 2 || events[0].Decision != "llm_call" || events[0].LLMOrdinal != 1 || events[0].LLMAttempt != 2 || events[1].LLMOrdinal != 2 {
+		t.Fatalf("unexpected LLM trace events: %+v", events)
 	}
 }
 
@@ -2892,6 +3000,50 @@ func TestRunChatExchangeRejectsRawTrustedEvidence(t *testing.T) {
 	}
 }
 
+func TestAttachProviderEnablesTurnRouterOnlyForLocalOllama(t *testing.T) {
+	rt, err := newRuntime(context.Background(), &globalOptions{StorageDir: t.TempDir(), Model: "qwen3.5:9b"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	rt.Provider = providers.NewOpenAICompatibleProvider("http://127.0.0.1:11434/v1", "", true)
+	if router := rt.attachProviderToProcess().TurnRouter; router == nil {
+		t.Fatal("local Ollama must enable turn routing")
+	}
+
+	rt.Provider = providers.NewOpenAICompatibleProvider("https://openrouter.ai/api/v1", "OPENROUTER_API_KEY", false)
+	if router := rt.attachProviderToProcess().TurnRouter; router != nil {
+		t.Fatal("cloud provider must not receive the local turn router")
+	}
+}
+
+func TestProviderEndpointCatalogContainsOnlyNonSecretFacts(t *testing.T) {
+	endpoints := providerRuntimeEndpoints(app.ProviderOllama, app.DefaultOllamaBaseURL, "http://127.0.0.1:11434")
+	endpointByID := map[string]process.ProviderAPIEndpoint{}
+	for _, endpoint := range endpoints {
+		endpointByID[endpoint.ID] = endpoint
+	}
+	for id, want := range map[string]struct{ method, url string }{
+		"installed_models": {method: "GET", url: "http://127.0.0.1:11434/api/tags"},
+		"running_models":   {method: "GET", url: "http://127.0.0.1:11434/api/ps"},
+		"chat":             {method: "POST", url: "http://127.0.0.1:11434/v1/chat/completions"},
+	} {
+		endpoint := endpointByID[id]
+		if endpoint.Method != want.method || endpoint.URL != want.url {
+			t.Fatalf("unexpected %s endpoint: %+v", id, endpoint)
+		}
+	}
+	data, err := json.Marshal(endpoints)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, forbidden := range []string{"api_key", "token", "authorization", "bearer"} {
+		if strings.Contains(strings.ToLower(string(data)), forbidden) {
+			t.Fatalf("provider endpoint catalog contains secret-related field %q: %s", forbidden, data)
+		}
+	}
+}
+
 func TestCustomOpenRouterBaseURLRequiresTrustAndDoesNotPersist(t *testing.T) {
 	storageDir := t.TempDir()
 	_, err := newRuntime(context.Background(), &globalOptions{StorageDir: storageDir, Model: "openai/gpt-4.1-mini", OpenRouterBaseURL: "https://gateway.example/api"})
@@ -2907,6 +3059,114 @@ func TestCustomOpenRouterBaseURLRequiresTrustAndDoesNotPersist(t *testing.T) {
 	}
 	if cfg.OpenRouterBaseURL != app.DefaultOpenRouterBaseURL {
 		t.Fatalf("trusted one-shot base URL persisted: %+v", cfg)
+	}
+}
+
+func TestProviderSlashListsAndPersistsOllamaPreset(t *testing.T) {
+	storageDir := t.TempDir()
+	rt, err := newRuntime(context.Background(), &globalOptions{StorageDir: storageDir, Model: "openai/gpt-4.1-mini"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, err := handleSlashResult(context.Background(), io.Discard, rt, "session_test", "/provider")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(result.Output, "openrouter") || !strings.Contains(result.Output, "ollama") || !strings.Contains(result.Output, "lmstudio") {
+		t.Fatalf("provider list missing presets: %s", result.Output)
+	}
+	var diag bytes.Buffer
+	result, err = handleSlashResult(context.Background(), &diag, rt, "session_test", "/provider ollama")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.ActiveConfig == nil {
+		t.Fatal("provider switch should return active config")
+	}
+	if rt.Config.ActiveProviderID != app.ProviderOllama {
+		t.Fatalf("provider not switched: %+v", rt.Config)
+	}
+	if rt.Config.OpenRouterBaseURL != app.DefaultOllamaBaseURL {
+		t.Fatalf("ollama base URL not set: %+v", rt.Config)
+	}
+	if rt.Config.ActiveModel != "qwen3.5:9b" || rt.Config.MemoryModel != "qwen3.5:9b" {
+		t.Fatalf("ollama default model not set: %+v", rt.Config)
+	}
+	if !strings.Contains(diag.String(), "active provider: ollama") {
+		t.Fatalf("diagnostic missing provider switch: %s", diag.String())
+	}
+	persisted, err := app.NewConfigManager(storageDir).Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if persisted.ActiveProviderID != app.ProviderOllama || persisted.OpenRouterBaseURL != app.DefaultOllamaBaseURL || persisted.ActiveModel != "qwen3.5:9b" {
+		t.Fatalf("ollama preset not persisted: %+v", persisted)
+	}
+	reloaded, err := newRuntime(context.Background(), &globalOptions{StorageDir: storageDir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	provider := reloaded.ensureProvider()
+	openaiCompatible, ok := provider.(*providers.OpenRouterProvider)
+	if !ok {
+		t.Fatalf("expected OpenAI-compatible provider, got %T", provider)
+	}
+	if !openaiCompatible.APIKeyOptional || openaiCompatible.BaseURL != app.DefaultOllamaBaseURL {
+		t.Fatalf("ollama provider not keyless/local: %+v", openaiCompatible)
+	}
+}
+
+func TestProviderSlashPersistsOpenAIPresetWithOwnKeyEnv(t *testing.T) {
+	storageDir := t.TempDir()
+	rt, err := newRuntime(context.Background(), &globalOptions{StorageDir: storageDir, Model: "qwen3.5:9b", OpenRouterBaseURL: app.DefaultOllamaBaseURL, TrustOpenRouterBaseURL: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := handleSlashResult(context.Background(), io.Discard, rt, "session_test", "/provider openai"); err != nil {
+		t.Fatal(err)
+	}
+	if rt.Config.ActiveProviderID != app.ProviderOpenAI || rt.Config.OpenRouterBaseURL != app.DefaultOpenAIBaseURL {
+		t.Fatalf("openai preset not set: %+v", rt.Config)
+	}
+	if rt.Config.ActiveModel != "gpt-4.1-mini" {
+		t.Fatalf("openai default model not set: %+v", rt.Config)
+	}
+	openaiCompatible := rt.ensureProvider().(*providers.OpenRouterProvider)
+	if openaiCompatible.APIKeyEnv != "OPENAI_API_KEY" || openaiCompatible.APIKeyOptional {
+		t.Fatalf("openai key env not configured: %+v", openaiCompatible)
+	}
+}
+
+func TestModelSlashPreservesOneShotLocalBaseURLInRuntime(t *testing.T) {
+	storageDir := t.TempDir()
+	rt, err := newRuntime(context.Background(), &globalOptions{
+		StorageDir:             storageDir,
+		Model:                  "qwen3.5:9b",
+		OpenRouterBaseURL:      "http://127.0.0.1:11434/v1",
+		TrustOpenRouterBaseURL: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	fake := providers.NewFakeProvider()
+	fake.Models = []string{"qwen3.5:9b"}
+	rt.Provider = fake
+	var out, diag bytes.Buffer
+	if _, err := handleSlash(context.Background(), &out, &diag, rt, "session_test", "/model qwen3.5:9b"); err != nil {
+		t.Fatal(err)
+	}
+	if rt.Config.OpenRouterBaseURL != "http://127.0.0.1:11434/v1" {
+		t.Fatalf("runtime local base URL was not preserved: %+v", rt.Config)
+	}
+	persisted, err := app.NewConfigManager(storageDir).Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if persisted.OpenRouterBaseURL != app.DefaultOpenRouterBaseURL {
+		t.Fatalf("one-shot local base URL persisted: %+v", persisted)
+	}
+	if persisted.ActiveModel != "qwen3.5:9b" || persisted.MemoryModel != "qwen3.5:9b" {
+		t.Fatalf("local model was not persisted: %+v", persisted)
 	}
 }
 
@@ -3218,8 +3478,17 @@ func TestProviderDisclosurePrintedOnceForOpenRouter(t *testing.T) {
 	var out bytes.Buffer
 	ensureProviderDisclosure(&out, rt)
 	ensureProviderDisclosure(&out, rt)
-	if strings.Count(out.String(), "Provider disclosure:") != 1 || !strings.Contains(out.String(), "OPENROUTER_API_KEY") {
+	if strings.Count(out.String(), "Provider disclosure:") != 1 || !strings.Contains(out.String(), "Provider API key") {
 		t.Fatalf("bad disclosure output: %q", out.String())
+	}
+}
+
+func TestProviderDisclosureLabelsLocalOllama(t *testing.T) {
+	text := providerDisclosureText("http://127.0.0.1:11434/v1")
+	for _, want := range []string{"Local provider disclosure:", "local OpenAI-compatible provider", "API key is not required"} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("local disclosure missing %q: %s", want, text)
+		}
 	}
 }
 

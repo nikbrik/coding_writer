@@ -29,5 +29,10 @@ type ProcessAuditEvent struct {
 	MicrotaskID      string        `json:"microtask_id,omitempty"`
 	EvidenceRefs     []string      `json:"evidence_refs,omitempty"`
 	Model            string        `json:"model,omitempty"`
+	LLMOrdinal       int           `json:"llm_ordinal,omitempty"`
+	LLMPurpose       string        `json:"llm_purpose,omitempty"`
+	LLMAttempt       int           `json:"llm_attempt,omitempty"`
+	LLMDurationMS    int64         `json:"llm_duration_ms,omitempty"`
+	LLMSuccess       *bool         `json:"llm_success,omitempty"`
 	CreatedAt        time.Time     `json:"created_at"`
 }

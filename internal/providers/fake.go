@@ -11,20 +11,24 @@ import (
 )
 
 type FakeProvider struct {
-	mu                  sync.Mutex
-	Calls               []CompletionRequest
-	Models              []string
-	ChatResponse        string
-	ChatResponses       []string
-	ChatToolCalls       [][]app.ChatToolCall
-	ClassifierResponse  string
-	ClassifierResponses []string
-	ValidatorResponse   string
-	ValidatorResponses  []string
-	Err                 error
-	chatCallIdx         int
-	classifierCallIdx   int
-	validatorCallIdx    int
+	mu                      sync.Mutex
+	Calls                   []CompletionRequest
+	Models                  []string
+	ChatResponse            string
+	ChatResponses           []string
+	ChatToolCalls           [][]app.ChatToolCall
+	AllowEmptyChatResponses bool
+	ClassifierResponse      string
+	ClassifierResponses     []string
+	ValidatorResponse       string
+	ValidatorResponses      []string
+	RouterResponse          string
+	RouterResponses         []string
+	Err                     error
+	chatCallIdx             int
+	classifierCallIdx       int
+	validatorCallIdx        int
+	routerCallIdx           int
 }
 
 func NewFakeProvider() *FakeProvider {
@@ -41,7 +45,13 @@ func (p *FakeProvider) ListModels(ctx context.Context) ([]string, error) {
 	return append([]string(nil), p.Models...), nil
 }
 
-func (p *FakeProvider) Complete(ctx context.Context, req CompletionRequest) (CompletionResponse, error) {
+func (p *FakeProvider) Complete(ctx context.Context, req CompletionRequest) (response CompletionResponse, retErr error) {
+	req = applyInferencePolicy(ctx, req)
+	finishTrace := observeCompletion(ctx, req)
+	defer func() { finishTrace(retErr) }()
+	onDelta, _, onStart, onDone := streamCallbacks(ctx, req)
+	onStart()
+	defer onDone()
 	sanitized := req
 	sanitized.Messages = sanitizeMessages(req.Messages)
 	p.mu.Lock()
@@ -49,6 +59,27 @@ func (p *FakeProvider) Complete(ctx context.Context, req CompletionRequest) (Com
 	p.mu.Unlock()
 	if p.Err != nil {
 		return CompletionResponse{}, p.Err
+	}
+	if req.Purpose == PurposeRouter {
+		var content string
+		if len(p.RouterResponses) > 0 {
+			p.mu.Lock()
+			if p.routerCallIdx < len(p.RouterResponses) {
+				content = p.RouterResponses[p.routerCallIdx]
+				p.routerCallIdx++
+			}
+			p.mu.Unlock()
+		}
+		if content == "" {
+			content = p.RouterResponse
+		}
+		if content == "" {
+			content = defaultTurnRouteJSON()
+		}
+		if onDelta != nil {
+			onDelta(content)
+		}
+		return newAssistantMessage(content, req.Model, "fake"), nil
 	}
 	if req.Purpose == PurposeClassifier {
 		var content string
@@ -88,10 +119,12 @@ func (p *FakeProvider) Complete(ctx context.Context, req CompletionRequest) (Com
 	}
 	var content string
 	var toolCalls []app.ChatToolCall
+	scriptedChatResponse := false
 	if len(p.ChatResponses) > 0 {
 		p.mu.Lock()
 		if p.chatCallIdx < len(p.ChatResponses) {
 			content = p.ChatResponses[p.chatCallIdx]
+			scriptedChatResponse = true
 			if p.chatCallIdx < len(p.ChatToolCalls) {
 				toolCalls = append([]app.ChatToolCall(nil), p.ChatToolCalls[p.chatCallIdx]...)
 			}
@@ -99,10 +132,10 @@ func (p *FakeProvider) Complete(ctx context.Context, req CompletionRequest) (Com
 		}
 		p.mu.Unlock()
 	}
-	if content == "" {
+	if content == "" && !(scriptedChatResponse && p.AllowEmptyChatResponses) {
 		content = p.ChatResponse
 	}
-	if content == "" {
+	if content == "" && !(scriptedChatResponse && p.AllowEmptyChatResponses) {
 		prompt := joinMessages(sanitized.Messages)
 		if req.JSONMode {
 			content = defaultStructuredChatAnswer(prompt)
@@ -113,7 +146,14 @@ func (p *FakeProvider) Complete(ctx context.Context, req CompletionRequest) (Com
 	res := newAssistantMessage(content, req.Model, "fake")
 	res.ToolCalls = toolCalls
 	res.Message.ToolCalls = append([]app.ChatToolCall(nil), toolCalls...)
+	if onDelta != nil && len(toolCalls) == 0 {
+		onDelta(content)
+	}
 	return res, nil
+}
+
+func defaultTurnRouteJSON() string {
+	return `{"workflow":"chat","action_kind":"answer_question","transition_signal":"none","use_rag":false,"rag_query":"","tools":[],"classify_memory":false,"knowledge_status":"sufficient","missing_information":[],"clarifying_question":"","inference":{"internal":{"reasoning_effort":"none","max_tokens":512,"temperature":0},"answer":{"reasoning_effort":"low","max_tokens":1024,"temperature":0.2}},"reason":"minimal fake chat route"}`
 }
 
 func (p *FakeProvider) SnapshotCalls() []CompletionRequest {

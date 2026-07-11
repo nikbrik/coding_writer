@@ -11,7 +11,18 @@ import (
 	"github.com/nikbrik/coding_writer/internal/storage"
 )
 
-const DefaultOpenRouterBaseURL = "https://openrouter.ai/api/v1"
+const (
+	ProviderOpenRouter       = "openrouter"
+	ProviderOpenAI           = "openai"
+	ProviderOllama           = "ollama"
+	ProviderLMStudio         = "lmstudio"
+	ProviderLlamaCPP         = "llamacpp"
+	DefaultOpenRouterBaseURL = "https://openrouter.ai/api/v1"
+	DefaultOpenAIBaseURL     = "https://api.openai.com/v1"
+	DefaultOllamaBaseURL     = "http://127.0.0.1:11434/v1"
+	DefaultLMStudioBaseURL   = "http://127.0.0.1:1234/v1"
+	DefaultLlamaCPPBaseURL   = "http://127.0.0.1:8080/v1"
+)
 
 type ConfigOptions struct {
 	StorageDir             string
@@ -70,7 +81,7 @@ func (m *ConfigManager) EnsureStorageTree() error {
 }
 
 func (m *ConfigManager) Load() (AppConfig, error) {
-	cfg := AppConfig{StorageDir: m.StorageDir, OpenRouterBaseURL: DefaultOpenRouterBaseURL}
+	cfg := AppConfig{StorageDir: m.StorageDir, ActiveProviderID: ProviderOpenRouter, OpenRouterBaseURL: DefaultOpenRouterBaseURL}
 	configPath, err := m.ConfigPath()
 	if err != nil {
 		return cfg, err
@@ -90,6 +101,7 @@ func (m *ConfigManager) Load() (AppConfig, error) {
 	if cfg.OpenRouterBaseURL == "" {
 		cfg.OpenRouterBaseURL = DefaultOpenRouterBaseURL
 	}
+	normalizeProviderConfig(&cfg)
 	return cfg, nil
 }
 
@@ -98,6 +110,7 @@ func (m *ConfigManager) LoadEffective(opts ConfigOptions) (AppConfig, error) {
 	if err != nil {
 		return cfg, err
 	}
+	explicitBaseURL := false
 	if env := os.Getenv("ASSISTANT_MODEL"); env != "" {
 		cfg.ActiveModel = env
 	}
@@ -109,6 +122,7 @@ func (m *ConfigManager) LoadEffective(opts ConfigOptions) (AppConfig, error) {
 	}
 	if env := os.Getenv("ASSISTANT_OPENROUTER_BASE_URL"); env != "" {
 		cfg.OpenRouterBaseURL = env
+		explicitBaseURL = true
 	}
 	if opts.ActiveModel != "" {
 		cfg.ActiveModel = opts.ActiveModel
@@ -121,6 +135,7 @@ func (m *ConfigManager) LoadEffective(opts ConfigOptions) (AppConfig, error) {
 	}
 	if opts.OpenRouterBaseURL != "" {
 		cfg.OpenRouterBaseURL = opts.OpenRouterBaseURL
+		explicitBaseURL = true
 	}
 	if opts.StorageDir != "" {
 		cfg.StorageDir = opts.StorageDir
@@ -130,11 +145,18 @@ func (m *ConfigManager) LoadEffective(opts ConfigOptions) (AppConfig, error) {
 	if cfg.OpenRouterBaseURL == "" {
 		cfg.OpenRouterBaseURL = DefaultOpenRouterBaseURL
 	}
-	if err := validateBaseURL(cfg.OpenRouterBaseURL, opts.TrustOpenRouterBaseURL); err != nil {
+	normalizeProviderConfig(&cfg)
+	inferredLocalProvider := inferLocalProviderFromBaseURL(cfg.OpenRouterBaseURL)
+	allowPresetTrust := !explicitBaseURL && providerAllowsPersistedBaseURL(cfg)
+	allowLoopbackHTTP := opts.TrustOpenRouterBaseURL || (!explicitBaseURL && providerAllowsLoopbackHTTP(cfg))
+	if err := validateBaseURL(cfg.OpenRouterBaseURL, allowLoopbackHTTP); err != nil {
 		return cfg, err
 	}
-	if err := validateTrustedBaseURL(cfg.OpenRouterBaseURL, cfg.TrustedOpenRouterBaseURLs, opts.TrustOpenRouterBaseURL); err != nil {
+	if err := validateTrustedBaseURL(cfg.OpenRouterBaseURL, cfg.TrustedOpenRouterBaseURLs, opts.TrustOpenRouterBaseURL || allowPresetTrust); err != nil {
 		return cfg, err
+	}
+	if inferredLocalProvider != "" && opts.TrustOpenRouterBaseURL {
+		cfg.ActiveProviderID = inferredLocalProvider
 	}
 	if cfg.MemoryModel == "" {
 		cfg.MemoryModel = cfg.ActiveModel
@@ -152,10 +174,11 @@ func (m *ConfigManager) Save(cfg AppConfig) error {
 	if cfg.OpenRouterBaseURL == "" {
 		cfg.OpenRouterBaseURL = DefaultOpenRouterBaseURL
 	}
-	if err := validateBaseURL(cfg.OpenRouterBaseURL, false); err != nil {
+	normalizeProviderConfig(&cfg)
+	if err := validateBaseURL(cfg.OpenRouterBaseURL, providerAllowsLoopbackHTTP(cfg)); err != nil {
 		return err
 	}
-	if err := validateTrustedBaseURL(cfg.OpenRouterBaseURL, cfg.TrustedOpenRouterBaseURLs, false); err != nil {
+	if err := validateTrustedBaseURL(cfg.OpenRouterBaseURL, cfg.TrustedOpenRouterBaseURLs, providerAllowsPersistedBaseURL(cfg)); err != nil {
 		return err
 	}
 	configPath, err := m.ConfigPath()
@@ -166,6 +189,85 @@ func (m *ConfigManager) Save(cfg AppConfig) error {
 		return NewError(CategoryStorage, "config_write", err.Error(), err)
 	}
 	return nil
+}
+
+func normalizeProviderConfig(cfg *AppConfig) {
+	if cfg == nil {
+		return
+	}
+	cfg.ActiveProviderID = NormalizeProviderID(cfg.ActiveProviderID)
+	if cfg.OpenRouterBaseURL == "" {
+		cfg.OpenRouterBaseURL = DefaultProviderBaseURL(cfg.ActiveProviderID)
+	}
+}
+
+func NormalizeProviderID(provider string) string {
+	switch strings.ToLower(strings.TrimSpace(provider)) {
+	case "", ProviderOpenRouter:
+		return ProviderOpenRouter
+	case ProviderOpenAI:
+		return ProviderOpenAI
+	case ProviderOllama:
+		return ProviderOllama
+	case ProviderLMStudio, "lm-studio":
+		return ProviderLMStudio
+	case ProviderLlamaCPP, "llama.cpp", "llama-cpp":
+		return ProviderLlamaCPP
+	default:
+		return strings.ToLower(strings.TrimSpace(provider))
+	}
+}
+
+func DefaultProviderBaseURL(provider string) string {
+	switch NormalizeProviderID(provider) {
+	case ProviderOpenAI:
+		return DefaultOpenAIBaseURL
+	case ProviderOllama:
+		return DefaultOllamaBaseURL
+	case ProviderLMStudio:
+		return DefaultLMStudioBaseURL
+	case ProviderLlamaCPP:
+		return DefaultLlamaCPPBaseURL
+	default:
+		return DefaultOpenRouterBaseURL
+	}
+}
+
+func providerAllowsLoopbackHTTP(cfg AppConfig) bool {
+	switch cfg.ActiveProviderID {
+	case ProviderOllama, ProviderLMStudio, ProviderLlamaCPP:
+		return isKnownLocalProviderBaseURL(cfg.OpenRouterBaseURL)
+	default:
+		return false
+	}
+}
+
+func providerAllowsPersistedBaseURL(cfg AppConfig) bool {
+	return strings.TrimRight(cfg.OpenRouterBaseURL, "/") == strings.TrimRight(DefaultProviderBaseURL(cfg.ActiveProviderID), "/")
+}
+
+func isKnownLocalProviderBaseURL(raw string) bool {
+	return inferLocalProviderFromBaseURL(raw) != ""
+}
+
+func inferLocalProviderFromBaseURL(raw string) string {
+	parsed, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || parsed.Host == "" {
+		return ""
+	}
+	if parsed.Scheme != "http" || parsed.Path != "/v1" || !isLoopbackHost(parsed.Hostname()) {
+		return ""
+	}
+	switch parsed.Port() {
+	case "11434":
+		return ProviderOllama
+	case "1234":
+		return ProviderLMStudio
+	case "8080":
+		return ProviderLlamaCPP
+	default:
+		return ""
+	}
 }
 
 func validateBaseURL(raw string, allowLoopbackHTTP bool) error {

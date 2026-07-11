@@ -108,6 +108,9 @@ func ignoredFile(rel string) bool {
 		return true
 	}
 	ext := strings.ToLower(filepath.Ext(base))
+	if ext == "" {
+		return false
+	}
 	switch ext {
 	case ".md", ".go", ".txt", ".json", ".yaml", ".yml", ".toml":
 		return false

@@ -228,6 +228,7 @@ type MicrotaskState struct {
 
 type AppConfig struct {
 	ActiveProfileID           string            `json:"active_profile_id,omitempty"`
+	ActiveProviderID          string            `json:"active_provider_id,omitempty"`
 	ActiveModel               string            `json:"active_model,omitempty"`
 	StorageDir                string            `json:"storage_dir"`
 	OpenRouterBaseURL         string            `json:"openrouter_base_url"`
