@@ -7,10 +7,13 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -3000,7 +3003,7 @@ func TestRunChatExchangeRejectsRawTrustedEvidence(t *testing.T) {
 	}
 }
 
-func TestAttachProviderEnablesTurnRouterOnlyForLocalOllama(t *testing.T) {
+func TestAttachProviderEnablesTurnRouterForEveryRealProvider(t *testing.T) {
 	rt, err := newRuntime(context.Background(), &globalOptions{StorageDir: t.TempDir(), Model: "qwen3.5:9b"})
 	if err != nil {
 		t.Fatal(err)
@@ -3012,8 +3015,119 @@ func TestAttachProviderEnablesTurnRouterOnlyForLocalOllama(t *testing.T) {
 	}
 
 	rt.Provider = providers.NewOpenAICompatibleProvider("https://openrouter.ai/api/v1", "OPENROUTER_API_KEY", false)
+	if router := rt.attachProviderToProcess().TurnRouter; router == nil {
+		t.Fatal("cloud OpenRouter must use the same turn router")
+	}
+
+	rt.Provider = providers.NewFakeProvider()
 	if router := rt.attachProviderToProcess().TurnRouter; router != nil {
-		t.Fatal("cloud provider must not receive the local turn router")
+		t.Fatal("internal fake provider must remain explicitly scripted")
+	}
+}
+
+func TestCloudOpenRouterSimpleChatUsesRouterAndAnswerOnly(t *testing.T) {
+	const model = "cloud/test-model"
+	var completionCalls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/models":
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": []map[string]string{{"id": model}}})
+		case r.Method == http.MethodPost && r.URL.Path == "/chat/completions":
+			call := completionCalls.Add(1)
+			content := "4"
+			if call == 1 {
+				content = `{"workflow":"chat","action_kind":"answer_question","transition_signal":"none","use_rag":false,"rag_query":"","tools":[],"classify_memory":false,"knowledge_status":"sufficient","missing_information":[],"clarifying_question":"","inference":{"internal":{"reasoning_effort":"none","max_tokens":256,"temperature":0},"answer":{"reasoning_effort":"none","max_tokens":512,"temperature":0}},"reason":"simple arithmetic"}`
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id": "response", "model": model,
+				"choices": []any{map[string]any{"message": map[string]any{"content": content}}},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+
+	rt, err := newRuntime(context.Background(), &globalOptions{StorageDir: t.TempDir(), Model: model})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rt.Config.ActiveProviderID = app.ProviderOpenRouter
+	rt.Config.OpenRouterBaseURL = server.URL
+	rt.Provider = providers.NewOpenAICompatibleProvider(server.URL, "", true)
+
+	result, err := runChatExchange(context.Background(), rt, "cloud_simple", "Сколько будет 2+2?", false, false, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if calls := completionCalls.Load(); result.Answer != "4" || calls != 2 {
+		t.Fatalf("cloud simple chat must be router + answer: answer=%q calls=%d", result.Answer, calls)
+	}
+	for _, event := range result.AuditEvents {
+		if event.Decision == "prompt_improvement_call" || event.Decision == "semantic_intent_call" || event.LLMPurpose == string(providers.PurposeClassifier) {
+			t.Fatalf("legacy pipeline leaked into routed cloud chat: %+v", event)
+		}
+	}
+}
+
+func TestCloudOpenRouterProviderQuestionCallsProviderInfo(t *testing.T) {
+	const model = "cloud/test-model"
+	var completionCalls atomic.Int32
+	var server *httptest.Server
+	server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/models":
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": []map[string]string{{"id": model}}})
+		case r.Method == http.MethodPost && r.URL.Path == "/chat/completions":
+			call := completionCalls.Add(1)
+			message := map[string]any{"content": ""}
+			switch call {
+			case 1:
+				message["content"] = `{"workflow":"chat","action_kind":"answer_question","transition_signal":"none","use_rag":false,"rag_query":"","tools":["cw__provider_info"],"classify_memory":false,"knowledge_status":"needs_tool","missing_information":["current provider facts"],"clarifying_question":"","inference":{"internal":{"reasoning_effort":"none","max_tokens":256,"temperature":0},"answer":{"reasoning_effort":"low","max_tokens":512,"temperature":0}},"reason":"live provider evidence required"}`
+			case 2:
+				message["content"] = "I ignored the forced tool choice."
+			case 3:
+				message["content"] = fmt.Sprintf("Выбрана модель %s. Provider доступен, но состояние загрузки облачной модели не поддерживается. HTTP endpoint: %s/chat/completions.", model, server.URL)
+			default:
+				http.Error(w, "unexpected completion", http.StatusInternalServerError)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id": "response", "model": model,
+				"choices": []any{map[string]any{"message": message}},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+
+	rt, err := newRuntime(context.Background(), &globalOptions{StorageDir: t.TempDir(), Model: model})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rt.Config.ActiveProviderID = app.ProviderOpenRouter
+	rt.Config.OpenRouterBaseURL = server.URL
+	rt.Provider = providers.NewOpenAICompatibleProvider(server.URL, "", true)
+
+	result, err := runChatExchange(context.Background(), rt, "cloud_provider", "Какая модель сейчас выбрана и загружена ли она? Используй live-проверку.", false, false, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if calls := completionCalls.Load(); calls != 3 || !strings.Contains(result.Answer, model) || !strings.Contains(result.Answer, "runtime_status.loaded_models unsupported") {
+		t.Fatalf("cloud provider route did not use typed evidence: answer=%q calls=%d", result.Answer, calls)
+	}
+	toolCall, toolResult := false, false
+	recovered := false
+	for _, event := range result.AuditEvents {
+		toolCall = toolCall || event.Decision == "tool_call"
+		toolResult = toolResult || event.Decision == "tool_result"
+		recovered = recovered || event.Decision == "required_tool_call_recovered"
+	}
+	if !toolCall || !toolResult || !recovered {
+		t.Fatalf("provider tool audit missing: %+v", result.AuditEvents)
 	}
 }
 

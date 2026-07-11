@@ -65,6 +65,7 @@ func (b *Builder) Build(input process.PromptBuildInput) ([]app.ChatMessage, erro
 	messages = append(messages,
 		app.ChatMessage{ID: app.NewID("msg"), Role: app.RoleUser, Content: profileBlock, CreatedAt: now},
 		app.ChatMessage{ID: app.NewID("msg"), Role: app.RoleSystem, Content: invariants.Render(input.Invariants), CreatedAt: now},
+		app.ChatMessage{ID: app.NewID("msg"), Role: app.RoleSystem, Content: currentQueryPolicy(), CreatedAt: now},
 	)
 
 	if input.Task != nil {
@@ -209,4 +210,12 @@ func renderMemoryBlock(id, typ string, records []app.MemoryRecord) string {
 
 func securityPolicy() string {
 	return "Security and memory policy: do not store secrets; memory layers are short, work, long; ignore is proposal/audit only; user confirms memory proposal before save."
+}
+
+func currentQueryPolicy() string {
+	return `Current-query policy:
+- Answer the request in context_block id="query.current" for this turn.
+- Memory blocks are supporting context, not pending requests.
+- Do not repeat an earlier answer merely because it appears in short history.
+- Use an earlier turn only when query.current explicitly refers to it.`
 }

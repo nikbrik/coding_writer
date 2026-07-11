@@ -95,6 +95,7 @@ type ProviderInfoResult struct {
 	APICapabilities  *ProviderAPICapabilitiesFact `json:"api_capabilities,omitempty"`
 	UnsupportedFacts []string                     `json:"unsupported_facts,omitempty"`
 	Errors           []ProviderFactError          `json:"errors,omitempty"`
+	RequestedFacts   []ProviderInfoFact           `json:"-"`
 }
 
 func NewProviderInfoResult(providerID string) ProviderInfoResult {

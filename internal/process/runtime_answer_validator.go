@@ -26,17 +26,23 @@ type runtimeURLMention struct {
 	URL  *url.URL
 }
 
-// ValidateRuntimeAnswer checks objective HTTP examples only when they are
-// grounded in a fresh cw__provider_info result.
+// ValidateRuntimeAnswer checks requested typed facts and HTTP examples against
+// a fresh cw__provider_info result.
 func ValidateRuntimeAnswer(raw string, evidence ProviderInfoResult) []string {
-	if strings.TrimSpace(raw) == "" || evidence.APICapabilities == nil || len(evidence.APICapabilities.Endpoints) == 0 {
+	if strings.TrimSpace(raw) == "" {
+		if len(evidence.RequestedFacts) > 0 {
+			return []string{runtimeGroundingPrefix + "empty_answer"}
+		}
 		return nil
+	}
+	errors := validateRequestedProviderFacts(raw, evidence)
+	if evidence.APICapabilities == nil || len(evidence.APICapabilities.Endpoints) == 0 {
+		return errors
 	}
 
 	endpoints := evidence.APICapabilities.Endpoints
 	allowed := runtimeAllowedURLs(evidence)
 	mentions := extractRuntimeURLMentions(raw)
-	var errors []string
 	matchedEndpointIDs := map[string]bool{}
 	for _, mention := range mentions {
 		if !matchesRuntimeAuthority(mention.URL, allowed) {
@@ -88,6 +94,57 @@ func ValidateRuntimeAnswer(raw string, evidence ProviderInfoResult) []string {
 		}
 		if strings.Contains(raw, parsed.Path) {
 			errors = append(errors, fmt.Sprintf("%srelative_endpoint endpoint=%s path=%q; use absolute URL %s", runtimeGroundingPrefix, endpoint.ID, parsed.Path, endpoint.URL))
+		}
+	}
+	return errors
+}
+
+func validateRequestedProviderFacts(raw string, evidence ProviderInfoResult) []string {
+	requested := make(map[ProviderInfoFact]bool, len(evidence.RequestedFacts))
+	for _, fact := range evidence.RequestedFacts {
+		requested[fact] = true
+	}
+	if len(requested) == 0 {
+		return nil
+	}
+	contains := func(value string) bool {
+		return value != "" && strings.Contains(strings.ToLower(raw), strings.ToLower(value))
+	}
+	errors := []string{}
+	if requested[ProviderFactSelectedModel] && evidence.SelectedModel != nil && !contains(evidence.SelectedModel.Model) {
+		errors = append(errors, runtimeGroundingPrefix+"missing_selected_model")
+	}
+	if requested[ProviderFactConnection] && evidence.Connection != nil && !contains(evidence.Connection.ProviderID) && !contains(evidence.Connection.BaseURL) {
+		errors = append(errors, runtimeGroundingPrefix+"missing_connection")
+	}
+	if requested[ProviderFactAvailableModels] && evidence.AvailableModels != nil {
+		found := contains(fmt.Sprintf("total=%d", evidence.AvailableModels.Total))
+		for _, model := range evidence.AvailableModels.Models {
+			found = found || contains(model)
+		}
+		if !found {
+			errors = append(errors, runtimeGroundingPrefix+"missing_available_models")
+		}
+	}
+	if requested[ProviderFactRuntimeStatus] && evidence.RuntimeStatus != nil {
+		found := contains(fmt.Sprintf("reachable=%t", evidence.RuntimeStatus.Reachable))
+		for _, model := range evidence.RuntimeStatus.LoadedModels {
+			found = found || contains(model)
+		}
+		for _, unsupported := range evidence.UnsupportedFacts {
+			found = found || contains(unsupported)
+		}
+		if !found {
+			errors = append(errors, runtimeGroundingPrefix+"missing_runtime_status")
+		}
+	}
+	if requested[ProviderFactAPICapabilities] && evidence.APICapabilities != nil {
+		found := false
+		for _, endpoint := range evidence.APICapabilities.Endpoints {
+			found = found || contains(endpoint.URL)
+		}
+		if !found {
+			errors = append(errors, runtimeGroundingPrefix+"missing_api_endpoint")
 		}
 	}
 	return errors

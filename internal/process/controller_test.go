@@ -874,7 +874,8 @@ func TestProcessControllerRequiresProviderInfoThenStreamsFinalWithoutTools(t *te
 	ctrl, fake, dir := newTestController(t)
 	runner := providerInfoTestRunner()
 	ctrl.ToolRunner = runner
-	fake.ChatResponses = []string{"", "Сейчас загружена qwen3.5:9b."}
+	groundedAnswer := "Runtime: reachable=true; loaded_models=qwen3.5:9b. HTTP endpoint: POST http://127.0.0.1:11434/v1/chat/completions."
+	fake.ChatResponses = []string{"", groundedAnswer}
 	fake.ChatToolCalls = [][]app.ChatToolCall{providerInfoTestCall("call_provider_info")}
 	streamed := ""
 	result, err := ctrl.RunExchange(ctx, ExchangeInput{
@@ -884,12 +885,18 @@ func TestProcessControllerRequiresProviderInfoThenStreamsFinalWithoutTools(t *te
 	if err != nil {
 		t.Fatal(err)
 	}
-	if result.Answer != "Сейчас загружена qwen3.5:9b." || streamed != result.Answer || len(runner.calls) != 1 {
+	if result.Answer != groundedAnswer || streamed != result.Answer || len(runner.calls) != 1 {
 		t.Fatalf("provider info answer was not grounded and streamed: answer=%q stream=%q calls=%+v", result.Answer, streamed, runner.calls)
 	}
 	calls := fake.SnapshotCalls()
 	if chatCalls(calls) != 2 || len(calls[0].Tools) != 1 || len(calls[1].Tools) != 0 {
 		t.Fatalf("provider info must use tool-call completion then tool-free final completion: %+v", calls)
+	}
+	finalInstruction := calls[1].Messages[len(calls[1].Messages)-1].Content
+	for _, want := range []string{"Answer directly and concisely", "only facts needed by the current user request", "Do not add a greeting, tutorial"} {
+		if !strings.Contains(finalInstruction, want) {
+			t.Fatalf("provider info final instruction missing %q: %s", want, finalInstruction)
+		}
 	}
 	choice, ok := calls[0].ToolChoice.(map[string]any)
 	if !ok || choice["type"] != "function" {
@@ -938,15 +945,80 @@ func TestProcessControllerFailsClosedWhenProviderInfoProbeFails(t *testing.T) {
 	}
 }
 
-func TestProcessControllerRejectsMissingRequiredToolCall(t *testing.T) {
-	ctrl, fake, _ := newTestController(t)
-	ctrl.ToolRunner = providerInfoTestRunner()
-	fake.ChatResponse = "I will guess the current model."
-	_, err := ctrl.RunExchange(WithTurnRoute(context.Background(), providerInfoTestRoute()), ExchangeInput{
+func TestProcessControllerRecoversMissingRequiredProviderInfoToolCall(t *testing.T) {
+	ctrl, fake, dir := newTestController(t)
+	runner := providerInfoTestRunner()
+	ctrl.ToolRunner = runner
+	fake.ChatResponses = []string{"I will guess the current model.", "Сейчас загружена qwen3.5:9b."}
+	result, err := ctrl.RunExchange(WithTurnRoute(context.Background(), providerInfoTestRoute()), ExchangeInput{
 		SessionID: "provider_info_missing_call", Input: "Какая модель выбрана?", ActionKind: ActionAnswerQuestion,
 	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(result.Answer, "Runtime: reachable=true") || !strings.Contains(result.Answer, "HTTP endpoint: POST http://127.0.0.1:11434/v1/chat/completions") || len(runner.calls) != 1 || chatCalls(fake.SnapshotCalls()) != 2 {
+		t.Fatalf("provider info recovery failed: answer=%q tool_calls=%+v model_calls=%+v", result.Answer, runner.calls, fake.SnapshotCalls())
+	}
+	request, err := DecodeProviderInfoRequest(runner.calls[0].Function.Arguments)
+	if err != nil || len(request.Facts) != len(providerInfoFacts) {
+		t.Fatalf("recovered provider info call must request the bounded fact catalog: request=%+v err=%v", request, err)
+	}
+	events, err := NewAuditStore(dir).Latest(30)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if auditDecisionCount(events, "required_tool_call_recovered") != 1 || auditDecisionCount(events, "tool_call") != 1 || auditDecisionCount(events, "tool_result") != 1 {
+		t.Fatalf("provider info recovery audit missing: %+v", events)
+	}
+}
+
+func TestProcessControllerRecoversUngroundedProviderInfoAnswer(t *testing.T) {
+	ctrl, fake, dir := newTestController(t)
+	runner := providerInfoTestRunner()
+	ctrl.ToolRunner = runner
+	fake.ChatResponses = []string{"", "Здравствуйте! Сейчас я подробно расскажу."}
+	fake.ChatToolCalls = [][]app.ChatToolCall{providerInfoTestCall("call_ungrounded_provider_info")}
+	streamed := ""
+	result, err := ctrl.RunExchange(WithTurnRoute(context.Background(), providerInfoTestRoute()), ExchangeInput{
+		SessionID: "provider_info_ungrounded_answer", Input: "Какая модель загружена и какой endpoint используется?",
+		ActionKind: ActionAnswerQuestion, OnDelta: func(delta string) { streamed += delta },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"Runtime: reachable=true", "loaded_models=qwen3.5:9b", "HTTP endpoint: POST http://127.0.0.1:11434/v1/chat/completions"} {
+		if !strings.Contains(result.Answer, want) {
+			t.Fatalf("grounded fallback missing %q: %s", want, result.Answer)
+		}
+	}
+	if strings.Contains(result.Answer, "Здравствуйте") || streamed != result.Answer || chatCalls(fake.SnapshotCalls()) != 2 {
+		t.Fatalf("ungrounded model answer leaked: answer=%q stream=%q calls=%+v", result.Answer, streamed, fake.SnapshotCalls())
+	}
+	events, err := NewAuditStore(dir).Latest(30)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if auditDecisionCount(events, "provider_info_answer_recovered") != 1 {
+		t.Fatalf("provider answer recovery audit missing: %+v", events)
+	}
+}
+
+func TestProcessControllerStillRejectsMissingRequiredMCPToolCall(t *testing.T) {
+	ctrl, fake, _ := newTestController(t)
+	ctrl.ToolRunner = &fakeToolRunner{tools: []providers.ToolDefinition{{
+		Type: "function",
+		Function: providers.ToolFunction{
+			Name: "github_api__github_repo_info", Parameters: map[string]any{"type": "object"},
+		},
+	}}}
+	fake.ChatResponse = "I will guess without the selected tool."
+	route := providerInfoTestRoute()
+	route.Tools = []string{"github_api__github_repo_info"}
+	_, err := ctrl.RunExchange(WithTurnRoute(context.Background(), route), ExchangeInput{
+		SessionID: "mcp_missing_call", Input: "Проверь репозиторий.", ActionKind: ActionAnswerQuestion,
+	})
 	if err == nil || app.AsError(err).Code != "required_tool_not_called" {
-		t.Fatalf("missing required tool call must fail closed, got %v", err)
+		t.Fatalf("missing arbitrary MCP tool call must fail closed, got %v", err)
 	}
 }
 
@@ -1369,16 +1441,14 @@ func TestProcessControllerResetsStreamBeforeValidatedRetry(t *testing.T) {
 	}
 }
 
-func TestProcessControllerRepairsRuntimeGroundingOnce(t *testing.T) {
-	ctrl, fake, _ := newTestController(t)
+func TestProcessControllerRecoversInvalidRuntimeGroundingWithoutRetry(t *testing.T) {
+	ctrl, fake, dir := newTestController(t)
 	ctrl.ToolRunner = providerInfoTestRunner()
 	fake.ChatResponses = []string{
 		"",
 		"Проверьте загрузку: curl http://localhost:11434/api/tags?q=qwen3.5:9b",
-		"",
-		"Проверьте загрузку: curl http://localhost:11434/api/ps",
 	}
-	fake.ChatToolCalls = [][]app.ChatToolCall{providerInfoTestCall("call_runtime_1"), nil, providerInfoTestCall("call_runtime_2")}
+	fake.ChatToolCalls = [][]app.ChatToolCall{providerInfoTestCall("call_runtime_1")}
 	resets := 0
 	ctx := WithTurnRoute(context.Background(), providerInfoTestRoute())
 	result, err := ctrl.RunExchange(ctx, ExchangeInput{
@@ -1393,35 +1463,43 @@ func TestProcessControllerRepairsRuntimeGroundingOnce(t *testing.T) {
 	if !strings.Contains(result.Answer, "/api/ps") || strings.Contains(result.Answer, "?q=") {
 		t.Fatalf("unexpected repaired answer: %q", result.Answer)
 	}
-	if calls := chatCalls(fake.SnapshotCalls()); calls != 4 {
-		t.Fatalf("expected tool+answer and one fresh repair pair, got %d chat calls", calls)
+	if calls := chatCalls(fake.SnapshotCalls()); calls != 2 {
+		t.Fatalf("expected one tool+answer pair with deterministic recovery, got %d chat calls", calls)
 	}
-	if resets != 1 {
-		t.Fatalf("expected one stream reset, got %d", resets)
+	if resets != 0 {
+		t.Fatalf("buffered provider-info recovery must not expose a rejected stream, resets=%d", resets)
+	}
+	events, err := NewAuditStore(dir).Latest(30)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if auditDecisionCount(events, "provider_info_answer_recovered") != 1 {
+		t.Fatalf("missing deterministic provider answer recovery audit: %+v", events)
 	}
 }
 
-func TestProcessControllerStopsAfterOneRuntimeGroundingRepair(t *testing.T) {
+func TestProcessControllerRecoversUnsupportedRuntimeEndpointWithoutRetry(t *testing.T) {
 	ctrl, fake, _ := newTestController(t)
 	ctrl.ToolRunner = providerInfoTestRunner()
 	fake.ChatResponses = []string{
 		"",
-		"curl http://localhost:11434/api/tags?q=qwen3.5:9b",
-		"",
 		"curl http://localhost:11434/api/models/running",
 	}
-	fake.ChatToolCalls = [][]app.ChatToolCall{providerInfoTestCall("call_reject_1"), nil, providerInfoTestCall("call_reject_2")}
+	fake.ChatToolCalls = [][]app.ChatToolCall{providerInfoTestCall("call_reject_1")}
 	ctx := WithTurnRoute(context.Background(), providerInfoTestRoute())
-	_, err := ctrl.RunExchange(ctx, ExchangeInput{
+	result, err := ctrl.RunExchange(ctx, ExchangeInput{
 		SessionID:  "runtime_grounding_rejected",
 		Input:      "Покажи, как проверить загруженную модель.",
 		ActionKind: ActionAnswerQuestion,
 	})
-	if err == nil || app.AsError(err).Code != "validation_failed" || !strings.Contains(err.Error(), "runtime_grounding:") {
-		t.Fatalf("expected bounded runtime grounding rejection, got %v", err)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if calls := chatCalls(fake.SnapshotCalls()); calls != 4 {
-		t.Fatalf("runtime grounding must retry at most once, got %d chat calls", calls)
+	if strings.Contains(result.Answer, "/api/models/running") || !strings.Contains(result.Answer, "/api/ps") {
+		t.Fatalf("unsupported runtime endpoint leaked instead of grounded fallback: %q", result.Answer)
+	}
+	if calls := chatCalls(fake.SnapshotCalls()); calls != 2 {
+		t.Fatalf("runtime grounding recovery must not add model retries, got %d", calls)
 	}
 }
 

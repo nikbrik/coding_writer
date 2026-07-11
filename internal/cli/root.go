@@ -353,7 +353,7 @@ func (rt *runtime) attachProviderToProcess() *process.ProcessController {
 	pc.Provider = provider
 	pc.Classifier = rt.ensureClassifier()
 	pc.TurnRouter = nil
-	if compatible, ok := provider.(*providers.OpenRouterProvider); ok && providers.IsLocalOllamaBaseURL(compatible.BaseURL) {
+	if turnRoutingEnabled(provider) {
 		pc.TurnRouter = &process.TurnRouter{Provider: provider, Model: rt.Config.ActiveModel}
 	}
 	pc.ToolRunner = nil
@@ -378,6 +378,11 @@ func (rt *runtime) attachProviderToProcess() *process.ProcessController {
 		pc.InvariantValidator = nil
 	}
 	return pc
+}
+
+func turnRoutingEnabled(provider providers.LLMProvider) bool {
+	compatible, ok := provider.(*providers.OpenRouterProvider)
+	return ok && compatible != nil
 }
 
 func applyTaskMove(rt *runtime, stage app.TaskStage) (app.TaskState, error) {

@@ -28,6 +28,31 @@ func TestValidateRuntimeAnswerAcceptsProviderEvidenceExamples(t *testing.T) {
 	}
 }
 
+func TestValidateRuntimeAnswerRequiresRequestedTypedFacts(t *testing.T) {
+	evidence := testOllamaProviderInfo()
+	evidence.SelectedModel = &ProviderSelectedModelFact{Source: "configuration", Model: "qwen3.5:9b"}
+	evidence.RuntimeStatus = &ProviderRuntimeStatusFact{Source: "live_probe", Reachable: true, LoadedModels: []string{"qwen3.5:9b"}}
+	evidence.RequestedFacts = []ProviderInfoFact{
+		ProviderFactConnection,
+		ProviderFactSelectedModel,
+		ProviderFactRuntimeStatus,
+		ProviderFactAPICapabilities,
+	}
+	errors := ValidateRuntimeAnswer("Здравствуйте! Сейчас я подробно расскажу.", evidence)
+	for _, code := range []string{"missing_selected_model", "missing_connection", "missing_runtime_status", "missing_api_endpoint"} {
+		if !containsRuntimeError(errors, code) {
+			t.Fatalf("missing requested fact error %q: %+v", code, errors)
+		}
+	}
+	if errors := ValidateRuntimeAnswer("", evidence); !containsRuntimeError(errors, "empty_answer") {
+		t.Fatalf("empty provider answer must fail grounding: %+v", errors)
+	}
+	grounded := groundedProviderInfoAnswer(evidence)
+	if errors := ValidateRuntimeAnswer(grounded, evidence); len(errors) != 0 {
+		t.Fatalf("deterministic grounded answer rejected: answer=%q errors=%+v", grounded, errors)
+	}
+}
+
 func TestValidateRuntimeAnswerAcceptsEndpointDescriptionWithoutRequestDetails(t *testing.T) {
 	answers := []string{
 		"cw подключен через http://127.0.0.1:11434/v1/chat/completions.",

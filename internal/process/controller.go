@@ -1976,6 +1976,64 @@ func (c *ProcessController) completePrimaryChat(ctx context.Context, sessionID s
 	calledTools := map[string]bool{}
 	var providerInfo *ProviderInfoResult
 	toolOrdinal := 0
+	executeToolCall := func(call app.ChatToolCall, model string) error {
+		if !allowedTools[call.Function.Name] {
+			return app.NewError(app.CategoryValidation, "unselected_tool_call", "model called a tool that was not selected", nil)
+		}
+		toolOrdinal++
+		callDecision, resultDecision := toolAuditDecisions(call.Function.Name)
+		_ = c.saveAudit(sessionID, task, stage, action, callDecision, nil, "", "", model, auditReason(toolCallAuditReason(toolOrdinal, call.Function.Name)))
+		toolMsg, err := c.ToolRunner.Run(ctx, call)
+		if err != nil {
+			return err
+		}
+		working = append(working, toolMsg)
+		calledTools[call.Function.Name] = true
+		trustedEvidence = append(trustedEvidence, toolTrustedEvidence(call.Function.Name, toolMsg.Content))
+		if call.Function.Name == ProviderInfoToolName {
+			request, requestErr := DecodeProviderInfoRequest(call.Function.Arguments)
+			if requestErr != nil {
+				return requestErr
+			}
+			parsed, parseErr := DecodeProviderInfoResult(toolMsg.Content)
+			if parseErr != nil {
+				return parseErr
+			}
+			parsed.RequestedFacts = append([]ProviderInfoFact(nil), request.Facts...)
+			providerInfo = &parsed
+		}
+		_ = c.saveAudit(sessionID, task, stage, action, resultDecision, nil, "", "", model, auditReason(toolResultAuditReason(toolOrdinal, call.Function.Name, toolMsg.Content)))
+		return nil
+	}
+	completeToolAnswer := func() (primaryCompletion, error) {
+		finalMessages := append([]app.ChatMessage(nil), working...)
+		finalMessages = append(finalMessages, app.ChatMessage{
+			ID: app.NewID("msg"), Role: app.RoleSystem, CreatedAt: time.Now().UTC(),
+			Content: finalToolAnswerInstruction(providerInfo),
+		})
+		finalOnDelta, finalOnReasoning := onDelta, onReasoning
+		if providerInfo != nil {
+			finalOnDelta, finalOnReasoning = nil, nil
+		}
+		final, finalErr := c.Provider.Complete(ctx, providers.CompletionRequest{
+			Purpose: providers.PurposeChat, Model: c.Model, Messages: finalMessages, JSONMode: jsonMode,
+			OnDelta: finalOnDelta, OnReasoning: finalOnReasoning,
+		})
+		if finalErr == nil && providerInfo != nil {
+			groundingErrors := ValidateRuntimeAnswer(final.Message.Content, *providerInfo)
+			switch {
+			case providerInfo.IsError:
+				final.Message.Content = providerInfoUnavailableAnswer(*providerInfo)
+			case len(groundingErrors) > 0:
+				final.Message.Content = groundedProviderInfoAnswer(*providerInfo)
+				_ = c.saveAudit(sessionID, task, stage, action, "provider_info_answer_recovered", groundingErrors, "", "", final.Model, auditReason("model answer omitted required typed evidence"))
+			}
+			if onDelta != nil && strings.TrimSpace(final.Message.Content) != "" {
+				onDelta(final.Message.Content)
+			}
+		}
+		return primaryCompletion{Response: final, TrustedEvidence: trustedEvidence, ProviderInfo: providerInfo}, finalErr
+	}
 	for i := 0; i < maxPrimaryToolCalls; i++ {
 		toolChoice := any("auto")
 		if len(requiredTools) == 1 && toolOrdinal == 0 {
@@ -1997,6 +2055,18 @@ func (c *ProcessController) completePrimaryChat(ctx context.Context, sessionID s
 		}
 		if len(res.ToolCalls) == 0 {
 			if missing := missingRequiredTools(requiredTools, calledTools); len(missing) > 0 {
+				if len(missing) == 1 && missing[0] == ProviderInfoToolName && allowedTools[ProviderInfoToolName] {
+					call := fallbackProviderInfoToolCall()
+					working = append(working, app.ChatMessage{
+						ID: app.NewID("msg"), Role: app.RoleAssistant, CreatedAt: time.Now().UTC(),
+						ToolCalls: []app.ChatToolCall{call},
+					})
+					_ = c.saveAudit(sessionID, task, stage, action, "required_tool_call_recovered", nil, "", "", res.Model, auditReason("name="+ProviderInfoToolName+" provider_ignored_forced_tool_choice"))
+					if err := executeToolCall(call, res.Model); err != nil {
+						return primaryCompletion{}, err
+					}
+					return completeToolAnswer()
+				}
 				return primaryCompletion{}, app.NewError(app.CategoryValidation, "required_tool_not_called", "model did not call required tool: "+strings.Join(missing, ", "), nil)
 			}
 			if toolOrdinal > 0 && strings.TrimSpace(res.Message.Content) == "" {
@@ -2022,53 +2092,31 @@ func (c *ProcessController) completePrimaryChat(ctx context.Context, sessionID s
 		assistant.ToolCalls = append([]app.ChatToolCall(nil), res.ToolCalls...)
 		working = append(working, assistant)
 		for _, call := range res.ToolCalls {
-			if !allowedTools[call.Function.Name] {
-				return primaryCompletion{}, app.NewError(app.CategoryValidation, "unselected_tool_call", "model called a tool that was not selected", nil)
-			}
-			toolOrdinal++
-			callDecision, resultDecision := toolAuditDecisions(call.Function.Name)
-			_ = c.saveAudit(sessionID, task, stage, action, callDecision, nil, "", "", res.Model, auditReason(toolCallAuditReason(toolOrdinal, call.Function.Name)))
-			toolMsg, err := c.ToolRunner.Run(ctx, call)
-			if err != nil {
+			if err := executeToolCall(call, res.Model); err != nil {
 				return primaryCompletion{}, err
 			}
-			working = append(working, toolMsg)
-			calledTools[call.Function.Name] = true
-			trustedEvidence = append(trustedEvidence, toolTrustedEvidence(call.Function.Name, toolMsg.Content))
-			if call.Function.Name == ProviderInfoToolName {
-				parsed, parseErr := DecodeProviderInfoResult(toolMsg.Content)
-				if parseErr != nil {
-					return primaryCompletion{}, parseErr
-				}
-				providerInfo = &parsed
-			}
-			_ = c.saveAudit(sessionID, task, stage, action, resultDecision, nil, "", "", res.Model, auditReason(toolResultAuditReason(toolOrdinal, call.Function.Name, toolMsg.Content)))
 		}
 		if len(requiredTools) > 0 && len(missingRequiredTools(requiredTools, calledTools)) == 0 {
-			finalMessages := append([]app.ChatMessage(nil), working...)
-			finalMessages = append(finalMessages, app.ChatMessage{
-				ID: app.NewID("msg"), Role: app.RoleSystem, CreatedAt: time.Now().UTC(),
-				Content: finalToolAnswerInstruction(providerInfo),
-			})
-			finalOnDelta, finalOnReasoning := onDelta, onReasoning
-			if providerInfo != nil && providerInfo.IsError {
-				finalOnDelta, finalOnReasoning = nil, nil
-			}
-			final, finalErr := c.Provider.Complete(ctx, providers.CompletionRequest{
-				Purpose: providers.PurposeChat, Model: c.Model, Messages: finalMessages, JSONMode: jsonMode,
-				OnDelta: finalOnDelta, OnReasoning: finalOnReasoning,
-			})
-			if finalErr == nil && providerInfo != nil && providerInfo.IsError {
-				final.Message.Content = providerInfoUnavailableAnswer(*providerInfo)
-				if onDelta != nil {
-					onDelta(final.Message.Content)
-				}
-			}
-			return primaryCompletion{Response: final, TrustedEvidence: trustedEvidence, ProviderInfo: providerInfo}, finalErr
+			return completeToolAnswer()
 		}
 		continue
 	}
 	return primaryCompletion{}, app.NewError(app.CategoryValidation, "mcp_tool_loop_limit", "MCP tool call limit reached", nil)
+}
+
+func fallbackProviderInfoToolCall() app.ChatToolCall {
+	request := ProviderInfoRequest{Facts: []ProviderInfoFact{
+		ProviderFactConnection,
+		ProviderFactSelectedModel,
+		ProviderFactAvailableModels,
+		ProviderFactRuntimeStatus,
+		ProviderFactAPICapabilities,
+	}}
+	arguments, _ := json.Marshal(request)
+	return app.ChatToolCall{
+		ID: app.NewID("call"), Type: "function",
+		Function: app.ChatToolCallFunction{Name: ProviderInfoToolName, Arguments: string(arguments)},
+	}
 }
 
 func routeRequiresTools(ctx context.Context) bool {
@@ -2103,7 +2151,8 @@ func finalToolAnswerInstruction(providerInfo *ProviderInfoResult) string {
 	if providerInfo == nil {
 		return "Tool calls are complete. Return the final assistant answer using only the user request and tool results above. Do not call tools again."
 	}
-	return "The cw__provider_info call is complete. Answer only from its typed evidence. Distinguish configuration from live_probe facts. " +
+	return "The cw__provider_info call is complete. Answer directly and concisely, including only facts needed by the current user request. " +
+		"Do not add a greeting, tutorial, repeated summary, or unrelated endpoints. Answer only from typed evidence. Distinguish configuration from live_probe facts. " +
 		"Treat unsupported facts and errors as unverified, state that live state was not verified when applicable, and never replace missing evidence with assumptions. " +
 		"Use only API methods, absolute URLs, query parameters, required headers, and JSON fields present in api_capabilities."
 }
@@ -2118,6 +2167,48 @@ func providerInfoUnavailableAnswer(info ProviderInfoResult) string {
 	}
 	confirmed = append(confirmed, "Часть сведений получить не удалось. Живое состояние provider/model не подтверждено; повторите запрос после восстановления соединения.")
 	return strings.Join(confirmed, " ")
+}
+
+func groundedProviderInfoAnswer(info ProviderInfoResult) string {
+	lines := make([]string, 0, 8)
+	if info.SelectedModel != nil && strings.TrimSpace(info.SelectedModel.Model) != "" {
+		lines = append(lines, "Выбранная модель: "+info.SelectedModel.Model+" (source="+info.SelectedModel.Source+").")
+	}
+	if info.Connection != nil {
+		lines = append(lines, "Provider: "+info.Connection.ProviderID+"; base URL: "+info.Connection.BaseURL+" (source="+info.Connection.Source+").")
+	}
+	if info.RuntimeStatus != nil {
+		status := fmt.Sprintf("Runtime: reachable=%t", info.RuntimeStatus.Reachable)
+		if info.RuntimeStatus.SelectedModelLoaded != nil {
+			status += fmt.Sprintf("; selected_model_loaded=%t", *info.RuntimeStatus.SelectedModelLoaded)
+		}
+		if len(info.RuntimeStatus.LoadedModels) > 0 {
+			status += "; loaded_models=" + strings.Join(info.RuntimeStatus.LoadedModels, ",")
+		}
+		lines = append(lines, status+" (source="+info.RuntimeStatus.Source+").")
+	}
+	if info.AvailableModels != nil {
+		status := fmt.Sprintf("Available models: total=%d", info.AvailableModels.Total)
+		if len(info.AvailableModels.Models) > 0 {
+			status += "; models=" + strings.Join(info.AvailableModels.Models, ",")
+		}
+		lines = append(lines, status+" (source="+info.AvailableModels.Source+").")
+	}
+	for _, fact := range info.UnsupportedFacts {
+		lines = append(lines, "Не подтверждено: "+fact+" unsupported.")
+	}
+	for _, factErr := range info.Errors {
+		lines = append(lines, fmt.Sprintf("Не подтверждено: %s error=%s.", factErr.Fact, factErr.Code))
+	}
+	if info.APICapabilities != nil {
+		for _, endpoint := range info.APICapabilities.Endpoints {
+			lines = append(lines, "HTTP endpoint: "+strings.ToUpper(endpoint.Method)+" "+endpoint.URL+".")
+		}
+	}
+	if len(lines) == 0 {
+		return "Provider-info не вернул подтвержденных сведений."
+	}
+	return strings.Join(lines, "\n")
 }
 
 func mcpToolTrustedEvidence(toolName, result string) string {

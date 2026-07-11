@@ -26,11 +26,12 @@ func TestPromptBuilderOrderAndUntrustedTags(t *testing.T) {
 		`id="profile.active"`,
 		"Invariant policy",
 		`id="invariants.active"`,
+		"Current-query policy",
 		`id="task.current"`,
 		`id="memory.working"`,
 		`id="memory.long"`,
 		`id="memory.short"`,
-		"query",
+		`<context_block id="query.current"`,
 	}
 	last := -1
 	for _, needle := range order {
@@ -61,6 +62,36 @@ func TestPromptBuilderOrderAndUntrustedTags(t *testing.T) {
 				t.Fatalf("untrusted context must use user role, got %s for %q", msg.Role, msg.Content)
 			}
 		}
+	}
+}
+
+func TestPromptBuilderMakesCurrentQueryAuthoritativeOverShortHistory(t *testing.T) {
+	profile := profiles.DefaultProfiles(time.Now().UTC())[0]
+	messages, err := NewBuilder().Build(BuildInput{
+		Profile: profile,
+		Memory: app.MemoryBundle{Short: []app.MemoryRecord{
+			{Layer: app.LayerShort, Kind: "history_user", Content: "Сколько будет 2+2?"},
+			{Layer: app.LayerShort, Kind: "history_assistant", Content: "4"},
+		}},
+		Query: "Как я могу продолжить?",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rendered := RenderMessages(messages)
+	for _, want := range []string{
+		`Answer the request in context_block id="query.current"`,
+		"Memory blocks are supporting context, not pending requests",
+		"Do not repeat an earlier answer",
+		`id="query.current"`,
+		"Как я могу продолжить?",
+	} {
+		if !strings.Contains(rendered, want) {
+			t.Fatalf("current-query policy missing %q:\n%s", want, rendered)
+		}
+	}
+	if messages[len(messages)-1].Role != app.RoleUser || !strings.Contains(messages[len(messages)-1].Content, `id="query.current"`) {
+		t.Fatalf("current query must remain the final user message: %+v", messages[len(messages)-1])
 	}
 }
 
