@@ -89,6 +89,24 @@ func (p *OpenRouterProvider) ListModels(ctx context.Context) ([]string, error) {
 
 func (p *OpenRouterProvider) Complete(ctx context.Context, req CompletionRequest) (response CompletionResponse, retErr error) {
 	req = applyInferencePolicy(ctx, req)
+	if IsLocalOllamaBaseURL(p.BaseURL) {
+		if ctxOpts, ok := OllamaOptionsFromContext(ctx); ok {
+			if req.OllamaOptions == nil {
+				req.OllamaOptions = map[string]any{}
+			}
+			for k, v := range ctxOpts {
+				if _, exists := req.OllamaOptions[k]; !exists {
+					req.OllamaOptions[k] = v
+				}
+			}
+		}
+		if req.OllamaOptions == nil {
+			req.OllamaOptions = map[string]any{}
+		}
+		if _, ok := req.OllamaOptions["num_ctx"]; !ok {
+			req.OllamaOptions["num_ctx"] = 2048
+		}
+	}
 	finishTrace := observeCompletion(ctx, req)
 	defer func() { finishTrace(retErr) }()
 	onDelta, onReasoning, onStart, onDone := streamCallbacks(ctx, req)
@@ -130,6 +148,9 @@ func (p *OpenRouterProvider) Complete(ctx context.Context, req CompletionRequest
 	}
 	if req.ReasoningEffort != nil && IsLocalOllamaBaseURL(p.BaseURL) {
 		body["reasoning_effort"] = *req.ReasoningEffort
+	}
+	if IsLocalOllamaBaseURL(p.BaseURL) && len(req.OllamaOptions) > 0 {
+		body["options"] = req.OllamaOptions
 	}
 	var buf bytes.Buffer
 	if err := json.NewEncoder(&buf).Encode(body); err != nil {

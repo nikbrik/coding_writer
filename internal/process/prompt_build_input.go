@@ -9,9 +9,10 @@ type PromptBuildInput struct {
 	Memory     app.MemoryBundle
 	Invariants []app.Invariant
 	RAG        app.RAGContext
-	Query      string
-	Stage      app.TaskStage
-	ActionKind ActionKind
+	Query          string
+	Stage          app.TaskStage
+	ActionKind     ActionKind
+	OptimizationMode string
 }
 
 // PromptBuilder builds chat messages from a prompt input.

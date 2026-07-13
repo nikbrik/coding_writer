@@ -803,8 +803,8 @@ func (m Model) headerView() string {
 		status = string(m.task.Status)
 	}
 	title := styleTitle().Render("codingwriter")
-	line := fmt.Sprintf("%s %s | model=%s | profile=%s | task=%s | stage=%s | expected=%s | status=%s",
-		title, shortBuildVersion(build), emptyDash(cfg.ActiveModel), emptyDash(cfg.ActiveProfileID), task, stage, expected, status)
+	line := fmt.Sprintf("%s %s | model=%s | profile=%s | opt=%s | task=%s | stage=%s | expected=%s | status=%s",
+		title, shortBuildVersion(build), emptyDash(cfg.ActiveModel), emptyDash(cfg.ActiveProfileID), optimizationLabel(cfg.OptimizationMode), task, stage, expected, status)
 	return trimWidth(line, m.width) + "\n" + lipgloss.NewStyle().Foreground(lipgloss.Color("63")).Render(strings.Repeat("─", max(1, m.width)))
 }
 
@@ -1204,6 +1204,7 @@ func (m Model) statusView(width int) string {
 		"storage: "+emptyDash(m.backend.StorageDir()),
 		"model: "+emptyDash(cfg.ActiveModel),
 		"profile: "+emptyDash(cfg.ActiveProfileID),
+		"optimization: "+optimizationLabel(cfg.OptimizationMode),
 		"session: "+emptyDash(m.sessionID),
 		"started: "+tuiSessionTime(m.startedAt),
 		fmt.Sprintf("latest audit: %d", len(m.audit)),
@@ -1361,6 +1362,9 @@ func slashCommandCatalog() []slashCommandItem {
 		{Command: "/provider <id>", Description: "switch provider"},
 		{Command: "/model", Description: "open model picker"},
 		{Command: "/model <id>", Description: "set active model"},
+		{Command: "/optimize", Description: "show local LLM optimization mode"},
+		{Command: "/optimize on", Description: "enable optimized local LLM settings"},
+		{Command: "/optimize off", Description: "use baseline local LLM settings"},
 		{Command: "/mcp", Description: "list configured MCP servers"},
 		{Command: "/mcp add <name>", Description: "register stdio MCP server"},
 		{Command: "/mcp remove <server>", Description: "remove MCP server"},
@@ -2069,13 +2073,16 @@ func (m *Model) appendResponseLLMEvents(events []process.ProcessAuditEvent) {
 		if event.LLMDurationMS > 0 {
 			title += " · " + formatResponseDuration(time.Duration(event.LLMDurationMS)*time.Millisecond)
 		}
+		if params := llmParamSummary(event); params != "" {
+			title += " · " + params
+		}
 		status := "success"
 		severity := "info"
 		if event.LLMSuccess != nil && !*event.LLMSuccess {
 			status = "failed"
 			severity = "error"
 		}
-		summary := fmt.Sprintf("ordinal=%d attempt=%d model=%s status=%s", event.LLMOrdinal, event.LLMAttempt, event.Model, status)
+		summary := fmt.Sprintf("ordinal=%d attempt=%d model=%s %s status=%s", event.LLMOrdinal, event.LLMAttempt, event.Model, llmParamSummary(event), status)
 		m.events = append(m.events, timelineEvent{At: event.CreatedAt, Kind: "llm", Stage: event.Stage, Decision: event.Decision, Title: title, Summary: summary, Severity: severity})
 	}
 }
@@ -3671,6 +3678,36 @@ func emptyDash(value string) string {
 		return "-"
 	}
 	return value
+}
+
+func optimizationLabel(mode string) string {
+	if strings.ToLower(strings.TrimSpace(mode)) == "baseline" {
+		return "baseline"
+	}
+	return "optimized"
+}
+
+func llmParamSummary(event process.ProcessAuditEvent) string {
+	var b strings.Builder
+	if event.LLMTemperature != nil {
+		fmt.Fprintf(&b, "t=%.1f", *event.LLMTemperature)
+	} else {
+		b.WriteString("t=defaults")
+	}
+	if event.LLMMaxTokens != nil {
+		fmt.Fprintf(&b, " mt=%d", *event.LLMMaxTokens)
+	} else {
+		b.WriteString(" mt=-")
+	}
+	if e := strings.TrimSpace(event.LLMEffort); e != "" {
+		b.WriteString(" e=" + e)
+	} else {
+		b.WriteString(" e=-")
+	}
+	if event.LLMNumCtx > 0 {
+		fmt.Fprintf(&b, " ctx=%d", event.LLMNumCtx)
+	}
+	return strings.TrimSpace(b.String())
 }
 
 func firstNonEmpty(values ...string) string {

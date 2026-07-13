@@ -34,5 +34,9 @@ type ProcessAuditEvent struct {
 	LLMAttempt       int           `json:"llm_attempt,omitempty"`
 	LLMDurationMS    int64         `json:"llm_duration_ms,omitempty"`
 	LLMSuccess       *bool         `json:"llm_success,omitempty"`
+	LLMTemperature   *float64      `json:"llm_temperature,omitempty"`
+	LLMMaxTokens     *int          `json:"llm_max_tokens,omitempty"`
+	LLMEffort        string        `json:"llm_effort,omitempty"`
+	LLMNumCtx        int           `json:"llm_num_ctx,omitempty"`
 	CreatedAt        time.Time     `json:"created_at"`
 }

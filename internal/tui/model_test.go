@@ -1035,7 +1035,7 @@ func TestSlashCommandsShowWhileTypingSlash(t *testing.T) {
 	next, _ := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("/")})
 	m = next.(Model)
 	view := m.View()
-	for _, want := range []string{"Slash commands", "/new", "/resume", "/profile", "/provider", "/model", "/rag setup", "/process audit", "/exit"} {
+	for _, want := range []string{"Slash commands", "/new", "/resume", "/profile", "/provider", "/model", "/optimize", "/rag setup", "/process audit", "/exit"} {
 		if !strings.Contains(view, want) {
 			t.Fatalf("slash help missing %q:\n%s", want, view)
 		}
@@ -1182,13 +1182,15 @@ func TestSlashPrefixEnterRunsModelPicker(t *testing.T) {
 
 func TestSlashCompletionUsesFirstVisibleMatch(t *testing.T) {
 	cases := map[string]string{
-		"/resu":      "/resume",
-		"/r":         "/resume",
-		"/pro":       "/profile",
-		"/profile c": "/profile create",
-		"/task ar":   "/task archive",
-		"/model":     "/model",
-		"/unknown":   "/unknown",
+		"/resu":       "/resume",
+		"/r":          "/resume",
+		"/pro":        "/profile",
+		"/profile c":  "/profile create",
+		"/task ar":    "/task archive",
+		"/model":      "/model",
+		"/opt":        "/optimize",
+		"/optimize o": "/optimize on",
+		"/unknown":    "/unknown",
 	}
 	for input, want := range cases {
 		if got := completeSlashCommand(input, 0); got != want {

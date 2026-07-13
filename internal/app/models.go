@@ -237,6 +237,7 @@ type AppConfig struct {
 	FavoriteModels            []string          `json:"favorite_models,omitempty"`
 	MCPServers                []MCPServerConfig `json:"mcp_servers,omitempty"`
 	RAG                       RAGConfig         `json:"rag,omitempty"`
+	OptimizationMode          string            `json:"optimization_mode,omitempty"`
 }
 
 type RAGConfig struct {

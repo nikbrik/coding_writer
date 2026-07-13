@@ -334,6 +334,7 @@ func (rt *runtime) ensureProcessController() *process.ProcessController {
 	rt.Process.Proposals = rt.Proposals
 	rt.Process.Model = rt.Config.ActiveModel
 	rt.Process.MemoryModel = rt.Config.MemoryModel
+	rt.Process.OptimizationMode = normalizeOptimizationMode(rt.Config.OptimizationMode)
 	rt.Process.Builder = rt.ensureBuilder()
 	rt.Process.PolicyRegistry = rt.PolicyRegistry
 	rt.Process.TransitionGate = rt.TransitionGate
@@ -637,6 +638,10 @@ func withLLMCallAudit(ctx context.Context, rt *runtime, sessionID string) contex
 			LLMAttempt:     trace.Attempt,
 			LLMDurationMS:  trace.Duration.Milliseconds(),
 			LLMSuccess:     &success,
+			LLMTemperature: trace.Temperature,
+			LLMMaxTokens:   trace.MaxTokens,
+			LLMEffort:      trace.ReasoningEffort,
+			LLMNumCtx:      trace.NumCtx,
 			CreatedAt:      trace.StartedAt.UTC(),
 		})
 	}})
@@ -5226,11 +5231,73 @@ func handleSlashResult(ctx context.Context, diag io.Writer, rt *runtime, session
 		return handleMCPSlashResult(ctx, rt, parts)
 	case "/rag":
 		return handleRAGSlashResult(ctx, rt, parts)
+	case "/optimize":
+		return handleOptimizeSlashResult(rt, parts)
 	default:
 		var out bytes.Buffer
 		done, err := handleSlashLegacy(ctx, &out, diag, rt, sessionID, line)
 		return slashContextResult{Done: done, Output: strings.TrimSpace(out.String())}, err
 	}
+}
+
+func normalizeOptimizationMode(mode string) string {
+	switch strings.ToLower(strings.TrimSpace(mode)) {
+	case "baseline", "off":
+		return "baseline"
+	case "optimized", "on":
+		return "optimized"
+	default:
+		return "optimized"
+	}
+}
+
+func optimizationModeLabel(mode string) string {
+	switch normalizeOptimizationMode(mode) {
+	case "baseline":
+		return "baseline"
+	default:
+		return "optimized"
+	}
+}
+
+func handleOptimizeSlashResult(rt *runtime, parts []string) (slashContextResult, error) {
+	if len(parts) == 1 {
+		return slashContextResult{Output: fmt.Sprintf("optimization: %s\nusage: /optimize on|off", optimizationModeLabel(rt.Config.OptimizationMode))}, nil
+	}
+	switch strings.ToLower(strings.TrimSpace(parts[1])) {
+	case "on", "optimized":
+		cfg, err := setOptimizationMode(rt, "optimized")
+		if err != nil {
+			return slashContextResult{}, err
+		}
+		return slashContextResult{ActiveConfig: &cfg, Output: "optimization: optimized"}, nil
+	case "off", "baseline":
+		cfg, err := setOptimizationMode(rt, "baseline")
+		if err != nil {
+			return slashContextResult{}, err
+		}
+		return slashContextResult{ActiveConfig: &cfg, Output: "optimization: baseline"}, nil
+	default:
+		return slashContextResult{Output: "usage: /optimize on|off"}, nil
+	}
+}
+
+func setOptimizationMode(rt *runtime, mode string) (app.AppConfig, error) {
+	normalized := normalizeOptimizationMode(mode)
+	runtimeConfig := rt.Config
+	cfg, err := rt.ConfigMgr.Update(func(cfg *app.AppConfig) error {
+		cfg.OptimizationMode = normalized
+		return nil
+	})
+	if err != nil {
+		return rt.Config, err
+	}
+	preserveRuntimeOnlyConfigFields(&cfg, runtimeConfig)
+	rt.Config = cfg
+	if rt.Process != nil {
+		rt.Process.OptimizationMode = normalized
+	}
+	return cfg, nil
 }
 
 func isReadOnlyTaskSlash(parts []string) bool {
@@ -5399,6 +5466,10 @@ Providers/models:
   /provider <id>               switch provider: openrouter, openai, ollama, lmstudio, llamacpp
   /model                       open model picker
   /model <id>                  set active model
+Local LLM optimization:
+  /optimize                    show current optimization mode
+  /optimize on                 optimized: router inference policy + Go prompt + num_ctx=4096
+  /optimize off                baseline: Ollama Modelfile defaults, minimal prompt
 MCP:
   /mcp                         list configured MCP servers
   /mcp add <name> --command <cmd> [--arg <arg>] [--allow-tool <name>] [--auto-approve]

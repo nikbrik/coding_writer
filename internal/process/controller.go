@@ -29,6 +29,7 @@ type ProcessController struct {
 	Provider           providers.LLMProvider
 	Model              string
 	MemoryModel        string
+	OptimizationMode   string
 	Builder            PromptBuilder
 	PolicyRegistry     *StagePolicyRegistry
 	TransitionGate     *TransitionGate
@@ -122,7 +123,10 @@ func (c *ProcessController) prepareTurnForState(ctx context.Context, sessionID, 
 		_ = c.saveAudit(sessionID, task, stage, action, decision, nil, "", "", route.Model, auditReason(turnRouteAuditReason(route)))
 	}
 	ctx = WithTurnRoute(ctx, route)
-	ctx = providers.WithInferencePolicy(ctx, route.Inference)
+	if c.OptimizationMode != "baseline" {
+		ctx = providers.WithInferencePolicy(ctx, route.Inference)
+		ctx = providers.WithOllamaOptions(ctx, map[string]any{"num_ctx": 4096})
+	}
 	return ctx, route, warnings
 }
 
@@ -592,14 +596,15 @@ func (c *ProcessController) RunExchange(ctx context.Context, input ExchangeInput
 	}
 
 	messages, err := c.Builder.Build(PromptBuildInput{
-		Profile:    profile,
-		Task:       promptTask,
-		Memory:     bundle,
-		Invariants: activeInvariants,
-		RAG:        input.RAGContext,
-		Query:      input.Input,
-		Stage:      promptStage,
-		ActionKind: action,
+		Profile:          profile,
+		Task:             promptTask,
+		Memory:           bundle,
+		Invariants:       activeInvariants,
+		RAG:              input.RAGContext,
+		Query:            input.Input,
+		Stage:            promptStage,
+		ActionKind:       action,
+		OptimizationMode: c.OptimizationMode,
 	})
 	if err != nil {
 		return nil, err

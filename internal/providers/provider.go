@@ -38,6 +38,46 @@ func InferencePolicyFromContext(ctx context.Context) (InferencePolicy, bool) {
 	return policy, ok
 }
 
+type ollamaOptionsContextKey struct{}
+
+// WithOllamaOptions attaches Ollama runtime options (e.g. num_ctx) to the
+// context so providers can apply them to local Ollama endpoints.
+func WithOllamaOptions(ctx context.Context, options map[string]any) context.Context {
+	if options == nil {
+		return ctx
+	}
+	merged := make(map[string]any, len(options))
+	for k, v := range options {
+		merged[k] = v
+	}
+	return context.WithValue(ctx, ollamaOptionsContextKey{}, merged)
+}
+
+func OllamaOptionsFromContext(ctx context.Context) (map[string]any, bool) {
+	opts, ok := ctx.Value(ollamaOptionsContextKey{}).(map[string]any)
+	return opts, ok
+}
+
+// ollamaNumCtxFromRequest returns the num_ctx that will be sent to Ollama for
+// the given request: an explicit value from OllamaOptions, or the Ollama
+// default of 2048 when unset. Returns 0 when no Ollama options are present.
+func ollamaNumCtxFromRequest(req CompletionRequest) int {
+	if len(req.OllamaOptions) == 0 {
+		return 0
+	}
+	if v, ok := req.OllamaOptions["num_ctx"]; ok {
+		switch n := v.(type) {
+		case int:
+			return n
+		case int64:
+			return int(n)
+		case float64:
+			return int(n)
+		}
+	}
+	return 2048
+}
+
 func applyInferencePolicy(ctx context.Context, req CompletionRequest) CompletionRequest {
 	if req.Purpose == PurposeRouter {
 		return req
@@ -67,12 +107,16 @@ type StreamObserver struct {
 }
 
 type CompletionTrace struct {
-	Purpose    CompletionPurpose
-	Model      string
-	Attempt    int
-	StartedAt  time.Time
-	Duration   time.Duration
-	Successful bool
+	Purpose         CompletionPurpose
+	Model           string
+	Attempt         int
+	StartedAt       time.Time
+	Duration        time.Duration
+	Successful      bool
+	Temperature     *float64
+	MaxTokens       *int
+	ReasoningEffort string
+	NumCtx          int
 }
 
 type CompletionObserver struct {
@@ -96,13 +140,21 @@ func observeCompletion(ctx context.Context, req CompletionRequest) func(error) {
 		if attempt <= 0 {
 			attempt = 1
 		}
+		var reasoningEffort string
+		if req.ReasoningEffort != nil {
+			reasoningEffort = *req.ReasoningEffort
+		}
 		observer.OnDone(CompletionTrace{
-			Purpose:    req.Purpose,
-			Model:      req.Model,
-			Attempt:    attempt,
-			StartedAt:  started,
-			Duration:   time.Since(started),
-			Successful: err == nil,
+			Purpose:         req.Purpose,
+			Model:           req.Model,
+			Attempt:         attempt,
+			StartedAt:       started,
+			Duration:        time.Since(started),
+			Successful:      err == nil,
+			Temperature:     req.Temperature,
+			MaxTokens:       req.MaxTokens,
+			ReasoningEffort: reasoningEffort,
+			NumCtx:          ollamaNumCtxFromRequest(req),
 		})
 	}
 }
@@ -150,6 +202,7 @@ type CompletionRequest struct {
 	TraceAttempt      int               `json:"-"`
 	OnDelta           func(string)      `json:"-"`
 	OnReasoning       func(string)      `json:"-"`
+	OllamaOptions     map[string]any    `json:"-"`
 }
 
 type CompletionResponse struct {

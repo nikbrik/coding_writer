@@ -47,6 +47,11 @@ func (b *Builder) Build(input process.PromptBuildInput) ([]app.ChatMessage, erro
 		{ID: app.NewID("msg"), Role: app.RoleSystem, Content: securityPolicy(), CreatedAt: now},
 		{ID: app.NewID("msg"), Role: app.RoleSystem, Content: b.PromptFactory.ProcessContractPrompt(), CreatedAt: now},
 	}
+	if input.OptimizationMode == "optimized" {
+		messages = append(messages,
+			app.ChatMessage{ID: app.NewID("msg"), Role: app.RoleSystem, Content: b.PromptFactory.GoCodingSystemPrompt(), CreatedAt: now},
+		)
+	}
 	if stage != "" {
 		stagePrompt, err := b.PromptFactory.StagePrompt(stage, action)
 		if err != nil {
