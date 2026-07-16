@@ -116,10 +116,16 @@ func (r *appMCPToolRunner) Tools(ctx context.Context) ([]providers.ToolDefinitio
 	return defs, nil
 }
 
-func routerToolCapabilities(servers []app.MCPServerConfig) []process.TurnToolCapability {
+func routerToolCapabilities(servers []app.MCPServerConfig, onlyServers ...string) []process.TurnToolCapability {
 	capabilities := []process.TurnToolCapability{process.ProviderInfoTurnCapability()}
+	allowedServers := map[string]bool{}
+	for _, name := range onlyServers {
+		if name = strings.TrimSpace(name); name != "" {
+			allowedServers[name] = true
+		}
+	}
 	for _, server := range servers {
-		if !server.Enabled {
+		if !server.Enabled || (len(allowedServers) > 0 && !allowedServers[server.Name]) {
 			continue
 		}
 		for _, configured := range server.Tools {
@@ -135,6 +141,11 @@ func routerToolCapabilities(servers []app.MCPServerConfig) []process.TurnToolCap
 		}
 	}
 	return capabilities
+}
+
+func projectRouterToolCapabilities(servers []app.MCPServerConfig, serverName string) []process.TurnToolCapability {
+	capabilities := routerToolCapabilities(servers, serverName)
+	return capabilities[1:]
 }
 
 func (r *appMCPToolRunner) Run(ctx context.Context, call app.ChatToolCall) (app.ChatMessage, error) {

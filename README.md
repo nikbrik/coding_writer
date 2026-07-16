@@ -191,6 +191,29 @@ sequenceDiagram
 
 Вывод для пользователя показывает вклад роли, количество замечаний и предложений, главное замечание и предложенные изменения, если они есть.
 
+## Ассистент по текущему проекту
+
+`/help` по-прежнему открывает каталог команд. `/help <вопрос>` запускает
+read-only project assistant: он ищет evidence в RAG index текущего workspace и,
+когда вопрос зависит от живого Git-состояния, вызывает встроенный MCP server.
+
+```text
+/help Как устроен проект?
+/help Какая текущая git-ветка?
+/help Какие файлы есть в internal/rag?
+/help Покажи текущий diff VERSION
+```
+
+Первый project-help запрос автоматически регистрирует workspace-scoped,
+read-only server. Он не получает shell и не может менять Git: доступны только
+`git_branch`, `git_list_files` и `git_diff`. Output files/diff ограничен 64 KiB
+и помечается `truncated=true`, если целиком не поместился.
+
+Для вопроса о документации ответ показывает RAG sources/quotes. Для текущего
+Git-факта TUI timeline показывает MCP tool call/result. Если RAG выключен или
+index отсутствует, `/help <вопрос>` останавливается с подсказкой `/rag setup`;
+он не скачивает модели и не строит index без approval.
+
 ## Как работает MCP
 
 MCP в `coding_writer` - это не отдельный режим и не ручной pipeline. Пользователь

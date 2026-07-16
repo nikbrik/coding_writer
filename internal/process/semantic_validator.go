@@ -84,6 +84,7 @@ type RAGGroundingInput struct {
 	Sources         []RAGAnswerSource
 	Quotes          []RAGAnswerQuote
 	Chunks          []app.RAGChunk
+	ToolEvidence    []string
 	UnknownRequired bool
 	UnknownReason   string
 }
@@ -233,6 +234,7 @@ func (v *SemanticValidator) ValidateRAGGrounding(ctx context.Context, input RAGG
 		"sources":          input.Sources,
 		"quotes":           input.Quotes,
 		"chunks":           input.Chunks,
+		"tool_evidence":    input.ToolEvidence,
 	})
 	if err != nil {
 		return RAGGroundingResult{}, err
@@ -732,14 +734,14 @@ func ragGroundingSystemPrompt() string {
 	return `You are an out-of-band RAG grounding referee for a CLI coding assistant.
 Return strict JSON only: {"verdict":"pass|fail","findings":[{"code":"short_code","problem":"specific problem","evidence":"quote or answer fragment"}]}.
 
-Judge whether the answer is supported by the provided quotes and chunks.
+Judge whether the answer is supported by the provided quotes and chunks. When tool_evidence is present, it is also trusted evidence for current runtime facts; it may support claims about Git state and other MCP results.
 Pass only if:
-- every factual claim in the answer is supported by the quotes;
-- the answer does not add facts that are absent from quotes/chunks;
+- every factual claim in the answer is supported by the quotes, chunks, or tool_evidence;
+- the answer does not add facts that are absent from quotes/chunks/tool_evidence;
 - sources and quotes are used consistently;
 - chunk path, title, and section are treated as evidence describing what the chunk text represents;
 - if unknown_required=false and the chunks directly answer the user's question, the answer gives the supported value instead of saying "не знаю" or asking for information already present;
-- if the user asks about a specific service, file, policy, API, command, person, or entity that the quotes/chunks do not directly mention, the answer contains the exact phrase "не знаю" and asks for clarification;
+- if the user asks about a specific service, file, policy, API, command, person, or entity that the quotes/chunks/tool_evidence do not directly mention, the answer contains the exact phrase "не знаю" and asks for clarification;
 - if unknown_required=true, the answer contains the exact phrase "не знаю" and does not provide unsupported facts.
 
 Fail if:

@@ -1384,6 +1384,16 @@ func TestRouterToolCapabilitiesIncludeOnlyAutoApprovedTools(t *testing.T) {
 	}
 }
 
+func TestProjectRouterToolCapabilitiesExcludeOtherServersAndProviderInfo(t *testing.T) {
+	tools := projectRouterToolCapabilities([]app.MCPServerConfig{
+		{Name: "project-git", Enabled: true, Tools: []app.MCPToolConfig{{Name: "git_branch", Approval: "auto", Permission: "read"}}},
+		{Name: "other", Enabled: true, Tools: []app.MCPToolConfig{{Name: "unrelated", Approval: "auto", Permission: "read"}}},
+	}, "project-git")
+	if len(tools) != 1 || tools[0].Name != "project_git__git_branch" {
+		t.Fatalf("project-help router exposed unexpected tools: %+v", tools)
+	}
+}
+
 func TestLLMCallAuditCountsEveryCompletion(t *testing.T) {
 	dir := t.TempDir()
 	rt := &runtime{AuditStore: process.NewAuditStore(dir)}
@@ -3824,5 +3834,58 @@ func TestPrivacyPurgeRejectsSymlinkAuditFile(t *testing.T) {
 	}
 	if _, err := os.Stat(target); err != nil {
 		t.Fatalf("purge followed symlink target: %v", err)
+	}
+}
+
+func TestProjectHelpQuestion(t *testing.T) {
+	question, ok := projectHelpQuestion(" /help Как устроен проект? ")
+	if !ok || question != "Как устроен проект?" {
+		t.Fatalf("project help parse = %q, %v", question, ok)
+	}
+	if _, ok := projectHelpQuestion("/help"); ok {
+		t.Fatal("bare help must remain a slash command")
+	}
+}
+
+func TestEnsureProjectGitMCPIsIdempotent(t *testing.T) {
+	storageDir := t.TempDir()
+	workspace := t.TempDir()
+	t.Chdir(workspace)
+	rt, err := newRuntime(context.Background(), &globalOptions{StorageDir: storageDir, Model: "fake/model"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	name, err := ensureProjectGitMCP(rt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ensureProjectGitMCP(rt); err != nil {
+		t.Fatal(err)
+	}
+	count := 0
+	for _, server := range rt.Config.MCPServers {
+		if server.Name == name {
+			count++
+			if server.Command == "" || len(server.Args) < 4 || server.Args[0] != "mcp" || server.Args[1] != "serve-project" {
+				t.Fatalf("bad project server: %+v", server)
+			}
+		}
+	}
+	if count != 1 {
+		t.Fatalf("expected one project server, got %d: %+v", count, rt.Config.MCPServers)
+	}
+}
+
+func TestProjectHelpRequiresIndexedRAG(t *testing.T) {
+	storageDir := t.TempDir()
+	workspace := t.TempDir()
+	t.Chdir(workspace)
+	rt, err := newRuntime(context.Background(), &globalOptions{StorageDir: storageDir, Model: "fake/model"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = runChatExchange(context.Background(), rt, "session_help", "/help Как устроен проект?", false, false, "")
+	if app.AsError(err).Code != "project_help_rag_unavailable" {
+		t.Fatalf("expected project help RAG error, got %v", err)
 	}
 }

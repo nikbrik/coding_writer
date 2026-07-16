@@ -602,6 +602,9 @@ func runChatExchange(ctx context.Context, rt *runtime, sessionID, input string, 
 }
 
 func runChatExchangeWithDelta(ctx context.Context, rt *runtime, sessionID, input string, renderOnly bool, requireMemoryProposal bool, verifyCommand string, ignoreCurrentTask bool, onDelta func(string), onReasoning func(string), onStreamReset func()) (chatResult, error) {
+	if _, projectHelp := projectHelpQuestion(input); projectHelp {
+		ignoreCurrentTask = true
+	}
 	if !renderOnly {
 		var result chatResult
 		err := withChatTurnLock(rt, sessionID, ignoreCurrentTask, func() error {
@@ -733,6 +736,25 @@ func retrieveRAGForChat(ctx context.Context, rt *runtime, input, searchQuery str
 }
 
 func runChatExchangeLocked(ctx context.Context, rt *runtime, sessionID, input string, renderOnly bool, requireMemoryProposal bool, verifyCommand string, ignoreCurrentTask bool, onDelta func(string), onReasoning func(string), onStreamReset func()) (chatResult, error) {
+	input, projectHelp := projectHelpQuestion(input)
+	projectMCPServer := ""
+	if projectHelp {
+		ignoreCurrentTask = true
+		var err error
+		if projectMCPServer, err = ensureProjectGitMCP(rt); err != nil {
+			return chatResult{OK: false, SessionID: sessionID, Model: rt.Config.ActiveModel}, err
+		}
+		if !rt.Config.RAG.Enabled {
+			return chatResult{OK: false, SessionID: sessionID, Model: rt.Config.ActiveModel}, app.ErrorWithHint(app.CategoryValidation, "project_help_rag_unavailable", "project help requires enabled RAG", "run /rag setup or /rag on", nil)
+		}
+		workspaceRoot, err := os.Getwd()
+		if err != nil {
+			return chatResult{OK: false, SessionID: sessionID, Model: rt.Config.ActiveModel}, app.NewError(app.CategoryStorage, "workspace_unavailable", err.Error(), err)
+		}
+		if _, err := (rag.Store{Root: filepath.Join(workspaceRoot, ".codingwriter")}).LoadManifest(workspaceRoot); err != nil {
+			return chatResult{OK: false, SessionID: sessionID, Model: rt.Config.ActiveModel}, app.ErrorWithHint(app.CategoryValidation, "project_help_rag_unavailable", "project help requires a RAG index", "run /rag setup or /rag index", err)
+		}
+	}
 	turnStartedAt := time.Now().UTC()
 	if err := rt.preflightProcess(ctx, process.ExchangeInput{SessionID: sessionID, Input: input, RenderOnly: renderOnly, IgnoreCurrentTask: ignoreCurrentTask}); err != nil {
 		return chatResult{OK: false, SessionID: sessionID, Model: rt.Config.ActiveModel}, err
@@ -751,10 +773,14 @@ func runChatExchangeLocked(ctx context.Context, rt *runtime, sessionID, input st
 	if !renderOnly {
 		pc = rt.attachProviderToProcess()
 		ctx = withLLMCallAudit(ctx, rt, sessionID)
+		toolCapabilities := routerToolCapabilities(rt.Config.MCPServers)
+		if projectHelp {
+			toolCapabilities = projectRouterToolCapabilities(rt.Config.MCPServers, projectMCPServer)
+		}
 		capabilities := process.TurnCapabilities{
 			RAGAvailable:      rt.Config.RAG.Enabled,
 			RAGRewriteEnabled: normalizeRAGSettings(rt.Config.RAG).RewriteEnabled,
-			Tools:             routerToolCapabilities(rt.Config.MCPServers),
+			Tools:             toolCapabilities,
 		}
 		preparedCtx, preparedRoute, warnings, prepErr := pc.PrepareTurn(ctx, process.ExchangeInput{SessionID: sessionID, Input: input, IgnoreCurrentTask: ignoreCurrentTask}, capabilities)
 		if prepErr != nil {
@@ -762,6 +788,12 @@ func runChatExchangeLocked(ctx context.Context, rt *runtime, sessionID, input st
 		}
 		ctx = preparedCtx
 		route = preparedRoute
+		if projectHelp {
+			route.Workflow = process.TurnWorkflowChat
+			route.UseRAG = true
+			route.RAGQuery = input
+			route.ClassifyMemory = false
+		}
 		routeWarnings = append(routeWarnings, warnings...)
 	}
 	routed := route.Workflow != ""
@@ -795,6 +827,9 @@ func runChatExchangeLocked(ctx context.Context, rt *runtime, sessionID, input st
 		}
 		ragContext, ragWarnings = retrieveRAGForChat(ctx, rt, input, searchQuery, renderOnly)
 	}
+	if projectHelp && len(route.Tools) > 0 {
+		ragContext.AllowToolEvidence = true
+	}
 	procInput := process.ExchangeInput{
 		SessionID: sessionID, Input: input, RenderOnly: renderOnly,
 		RequireMemoryProposal: requireMemoryProposal, TrustedEvidence: trustedEvidence,
@@ -810,7 +845,7 @@ func runChatExchangeLocked(ctx context.Context, rt *runtime, sessionID, input st
 		if route.Workflow == process.TurnWorkflowChat {
 			procInput.SkipPromptImprovement = true
 			procInput.SkipInputInvariants = true
-			procInput.MinimalValidation = true
+			procInput.MinimalValidation = !projectHelp
 		}
 	}
 	procResult, err := pc.RunExchange(ctx, procInput)
@@ -878,6 +913,59 @@ func runChatExchangeLocked(ctx context.Context, rt *runtime, sessionID, input st
 	}
 	result.AuditEvents = chatAuditEventsSince(rt.StorageDir, sessionID, result.Task, turnStartedAt)
 	return result, nil
+}
+
+func projectHelpQuestion(input string) (string, bool) {
+	trimmed := strings.TrimSpace(input)
+	if trimmed == "/help" {
+		return input, false
+	}
+	if !strings.HasPrefix(trimmed, "/help") || len(trimmed) == len("/help") || (trimmed[len("/help")] != ' ' && trimmed[len("/help")] != '\t') {
+		return input, false
+	}
+	rest := strings.TrimSpace(trimmed[len("/help"):])
+	if rest == "" {
+		return input, false
+	}
+	return rest, true
+}
+
+func ensureProjectGitMCP(rt *runtime) (string, error) {
+	if rt == nil || rt.ConfigMgr == nil {
+		return "", app.NewError(app.CategoryInternal, "missing_runtime", "runtime config is required", nil)
+	}
+	workspace, err := os.Getwd()
+	if err != nil {
+		return "", app.NewError(app.CategoryStorage, "workspace_unavailable", err.Error(), err)
+	}
+	executable, err := os.Executable()
+	if err != nil {
+		return "", app.NewError(app.CategoryInternal, "executable_path", err.Error(), err)
+	}
+	workspaceID := rag.WorkspaceID(workspace)
+	name := "project-git-" + workspaceID[:8]
+	server := app.MCPServerConfig{
+		Name:            name,
+		Transport:       mcpTransportStdio,
+		Command:         executable,
+		Args:            []string{"mcp", "serve-project", "--workspace", workspace},
+		ProtocolVersion: mcp.DefaultProtocolVersion,
+		Enabled:         true,
+		Tools: []app.MCPToolConfig{
+			{Name: "git_branch", Permission: mcpToolPermissionRead, Approval: mcpToolApprovalAuto, ReadOnly: true, AutoApprove: true, Description: "Get the current Git branch and HEAD for this project."},
+			{Name: "git_list_files", Permission: mcpToolPermissionRead, Approval: mcpToolApprovalAuto, ReadOnly: true, AutoApprove: true, Description: "List project files, optionally under a repo-relative path."},
+			{Name: "git_diff", Permission: mcpToolPermissionRead, Approval: mcpToolApprovalAuto, ReadOnly: true, AutoApprove: true, Description: "Get current Git diff for this project, optionally scoped to files."},
+		},
+	}
+	cfg, err := rt.ConfigMgr.Update(func(cfg *app.AppConfig) error {
+		upsertMCPServers(cfg, []app.MCPServerConfig{server})
+		return nil
+	})
+	if err != nil {
+		return "", err
+	}
+	rt.Config = cfg
+	return name, nil
 }
 
 func withChatTurnLock(rt *runtime, sessionID string, ignoreCurrentTask bool, fn func() error) error {
@@ -1541,24 +1629,28 @@ func runREPL(ctx context.Context, in io.Reader, out io.Writer, diag io.Writer, r
 			continue
 		}
 		if strings.HasPrefix(line, "/") {
-			result, err := handleSlashResult(ctx, diag, rt, sessionID, line)
-			if err != nil {
-				failed = true
-				printError(diag, err, false)
-			}
-			if strings.TrimSpace(result.Output) != "" {
-				_, _ = fmt.Fprintln(out, strings.TrimSpace(result.Output))
-			}
-			if result.ActiveSessionID != "" {
-				sessionID = result.ActiveSessionID
-			}
-			if result.Done {
-				if failed && !interactive {
-					return app.NewError(app.CategoryCLI, "batch_failed", "one or more non-interactive REPL commands failed", nil)
+			if _, projectHelp := projectHelpQuestion(line); projectHelp {
+				// Project help is a chat turn, not a static slash response.
+			} else {
+				result, err := handleSlashResult(ctx, diag, rt, sessionID, line)
+				if err != nil {
+					failed = true
+					printError(diag, err, false)
 				}
-				return nil
+				if strings.TrimSpace(result.Output) != "" {
+					_, _ = fmt.Fprintln(out, strings.TrimSpace(result.Output))
+				}
+				if result.ActiveSessionID != "" {
+					sessionID = result.ActiveSessionID
+				}
+				if result.Done {
+					if failed && !interactive {
+						return app.NewError(app.CategoryCLI, "batch_failed", "one or more non-interactive REPL commands failed", nil)
+					}
+					return nil
+				}
+				continue
 			}
-			continue
 		}
 		if err := rt.preflightProcess(ctx, process.ExchangeInput{SessionID: sessionID, Input: line}); err != nil {
 			failed = true
@@ -2426,7 +2518,24 @@ func privacyPurgeCommand(opts *globalOptions) *cobra.Command {
 
 func mcpCommand(opts *globalOptions) *cobra.Command {
 	cmd := &cobra.Command{Use: "mcp", Short: "Inspect and call configured MCP servers"}
-	cmd.AddCommand(mcpAddCommand(opts), mcpAllowCommand(opts), mcpConnectCommand(opts), mcpPresetCommand(opts), mcpRemoveCommand(opts), mcpToolsCommand(opts), mcpCallCommand(opts), mcpWatchCommand(opts), mcpWatchAgentCommand(opts))
+	cmd.AddCommand(mcpAddCommand(opts), mcpAllowCommand(opts), mcpConnectCommand(opts), mcpPresetCommand(opts), mcpRemoveCommand(opts), mcpToolsCommand(opts), mcpCallCommand(opts), mcpWatchCommand(opts), mcpWatchAgentCommand(opts), mcpServeProjectCommand())
+	return cmd
+}
+
+func mcpServeProjectCommand() *cobra.Command {
+	var workspace string
+	cmd := &cobra.Command{
+		Use:    "serve-project",
+		Short:  "Run the built-in project Git MCP server",
+		Hidden: true,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			if strings.TrimSpace(workspace) == "" {
+				return app.NewError(app.CategoryCLI, "missing_workspace", "--workspace is required", nil)
+			}
+			return mcp.ServeProject(cmd.Context(), cmd.InOrStdin(), cmd.OutOrStdout(), workspace)
+		},
+	}
+	cmd.Flags().StringVar(&workspace, "workspace", "", "workspace root pinned for project Git tools")
 	return cmd
 }
 

@@ -301,6 +301,9 @@ func ragAnswerContractApplies(action ActionKind, ctx app.RAGContext) bool {
 	if action != ActionAnswerQuestion {
 		return false
 	}
+	if ctx.AllowToolEvidence {
+		return false
+	}
 	if ctx.UnknownRequired {
 		return true
 	}

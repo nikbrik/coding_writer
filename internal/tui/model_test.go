@@ -412,6 +412,38 @@ func TestSubmitClearsInputImmediately(t *testing.T) {
 	}
 }
 
+func TestProjectHelpQuestionRunsChatExchange(t *testing.T) {
+	fake := &fakeBackend{responses: []ChatResponse{{OK: true, Answer: "project answer"}}}
+	m := NewModel(context.Background(), fake)
+	m.input.SetValue("/help Как устроен проект?")
+
+	next, cmd := m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	m = next.(Model)
+	if !m.busy || cmd == nil {
+		t.Fatal("project help should start chat exchange")
+	}
+	msg := exchangeFinishedFromCmd(t, cmd)
+	next, _ = m.Update(msg)
+	m = next.(Model)
+	if len(fake.requests) != 1 || fake.requests[0].Input != "/help Как устроен проект?" {
+		t.Fatalf("project help did not reach Exchange: %#v", fake.requests)
+	}
+	if strings.Contains(m.View(), "command\n/help Как устроен") {
+		t.Fatalf("project help rendered as static command:\n%s", m.View())
+	}
+}
+
+func TestIsProjectHelpInput(t *testing.T) {
+	for _, input := range []string{"/help question", "/help\tquestion"} {
+		if !isProjectHelpInput(input) {
+			t.Fatalf("expected project help for %q", input)
+		}
+	}
+	if isProjectHelpInput("/help") {
+		t.Fatal("bare help must stay a slash command")
+	}
+}
+
 func TestSubmitShowsInlineProgressInTimeline(t *testing.T) {
 	fake := &fakeBackend{
 		config:    app.AppConfig{ActiveModel: "fake/model", ActiveProfileID: "student"},

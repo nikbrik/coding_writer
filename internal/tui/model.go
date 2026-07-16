@@ -287,6 +287,14 @@ func (m Model) Init() tea.Cmd {
 	return tea.Batch(tea.ClearScreen, m.loadInitial(), m.spinner.Tick)
 }
 
+func isProjectHelpInput(text string) bool {
+	text = strings.TrimSpace(text)
+	if !strings.HasPrefix(text, "/help") || len(text) == len("/help") {
+		return false
+	}
+	return (text[len("/help")] == ' ' || text[len("/help")] == '\t') && strings.TrimSpace(text[len("/help"):]) != ""
+}
+
 func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	var cmds []tea.Cmd
 	inputHandled := false
@@ -607,7 +615,8 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			if text == "/exit" || text == "/quit" {
 				return m, tea.Quit
 			}
-			if !strings.HasPrefix(text, "/") {
+			projectHelp := isProjectHelpInput(text)
+			if !strings.HasPrefix(text, "/") || projectHelp {
 				m.lastUserInput = text
 				m.appendUserEvent(text)
 				m.anchorTimelineEvent(len(m.events) - 1)
@@ -627,7 +636,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					Warning:   "loading provider model list...",
 				})
 				cmds = append(cmds, m.loadModels())
-			} else if strings.HasPrefix(text, "/") {
+			} else if strings.HasPrefix(text, "/") && !projectHelp {
 				m.busyLabel = "выполняю команду"
 				cmds = append(cmds, m.runSlash(text))
 			} else {
@@ -1390,6 +1399,7 @@ func slashCommandCatalog() []slashCommandItem {
 		{Command: "/clear short", Description: "clear current chat memory"},
 		{Command: "/privacy", Description: "show privacy/storage summary"},
 		{Command: "/help", Description: "show available commands"},
+		{Command: "/help <question>", Description: "ask about current project using RAG and Git MCP"},
 		{Command: "/exit", Description: "quit TUI"},
 	}
 }

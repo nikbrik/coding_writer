@@ -739,7 +739,7 @@ func (c *ProcessController) RunExchange(ctx context.Context, input ExchangeInput
 			if len(validatorErrors) == 0 && c.SemanticValidator != nil && !input.MinimalValidation {
 				validatorErrors = RunStructuralValidators(parsed)
 				if len(validatorErrors) == 0 {
-					validatorErrors = append(validatorErrors, c.validateRAGAnswerGrounding(ctx, sessionID, taskPtr, input, parsed)...)
+					validatorErrors = append(validatorErrors, c.validateRAGAnswerGrounding(ctx, sessionID, taskPtr, input, parsed, trustedEvidence)...)
 				}
 				if len(validatorErrors) == 0 {
 					if auditErr := c.saveAudit(sessionID, taskPtr, stage, action, "semantic_output_call", nil, "", "", c.Model); auditErr != nil {
@@ -767,7 +767,7 @@ func (c *ProcessController) RunExchange(ctx context.Context, input ExchangeInput
 			} else if len(validatorErrors) == 0 {
 				validatorErrors = RunValidators(parsed)
 				if len(validatorErrors) == 0 {
-					validatorErrors = append(validatorErrors, c.validateRAGAnswerGrounding(ctx, sessionID, taskPtr, input, parsed)...)
+					validatorErrors = append(validatorErrors, c.validateRAGAnswerGrounding(ctx, sessionID, taskPtr, input, parsed, trustedEvidence)...)
 				}
 			}
 			if action == ActionAnswerQuestion && completion.ProviderInfo != nil {
