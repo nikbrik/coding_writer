@@ -109,7 +109,9 @@ LLM возвращает strict JSON:
 
 Локальная проверка контролирует только форму, enum, размеры и безопасные пути.
 Unsupported path при `line=0` объективно нормализуется в пустой repository-wide
-path; положительный line всё ещё обязан принадлежать changed-file diff hunk.
+path. Непустой path обязан точно совпадать с changed file или переданным sanitized
+RAG source; положительный line — с changed-file diff hunk или line range этого
+RAG source.
 Смысл замечаний генерирует LLM; keyword/regex не принимают semantic decisions.
 
 ## Security GitHub Actions
