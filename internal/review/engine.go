@@ -99,7 +99,7 @@ func (s Service) Run(ctx context.Context, repository string, number int) (Result
 		return Result{}, errors.New("RAG context must contain documentation and code")
 	}
 
-	payload, redactionTypes, err := reviewPayload(pr, ragEvidence)
+	payload, reviewInput, redactionTypes, err := reviewPayload(pr, ragEvidence)
 	if err != nil {
 		return Result{}, err
 	}
@@ -127,7 +127,7 @@ func (s Service) Run(ctx context.Context, repository string, number int) (Result
 		if err != nil {
 			return Result{}, fmt.Errorf("generate review: %w", err)
 		}
-		parsed, err = decodeReview(completion.Message.Content, pr, maxFindings)
+		parsed, err = decodeReview(completion.Message.Content, reviewInput, maxFindings)
 		if err == nil {
 			now := time.Now().UTC()
 			if s.Now != nil {
@@ -176,7 +176,7 @@ OUTPUT: return one strict JSON object and no Markdown or prose outside it. Requi
 	}
 }
 
-func reviewPayload(pr PullRequest, evidence RAGEvidence) ([]byte, []string, error) {
+func reviewPayload(pr PullRequest, evidence RAGEvidence) ([]byte, PullRequest, []string, error) {
 	redactionSet := map[string]bool{}
 	redact := func(value string) string {
 		redacted, findings := validation.RedactText(value)
@@ -187,18 +187,38 @@ func reviewPayload(pr PullRequest, evidence RAGEvidence) ([]byte, []string, erro
 	}
 
 	redactedPR := pr
+	redactedPR.Repository = redact(redactedPR.Repository)
+	redactedPR.URL = redact(redactedPR.URL)
 	redactedPR.Title = redact(redactedPR.Title)
 	redactedPR.Body = redact(redactedPR.Body)
+	redactedPR.State = redact(redactedPR.State)
+	redactedPR.BaseSHA = redact(redactedPR.BaseSHA)
+	redactedPR.HeadSHA = redact(redactedPR.HeadSHA)
+	redactedPR.Files = append([]PRFile(nil), pr.Files...)
+	for i := range redactedPR.Files {
+		redactedPR.Files[i].Path = redact(redactedPR.Files[i].Path)
+		redactedPR.Files[i].PreviousFilename = redact(redactedPR.Files[i].PreviousFilename)
+		redactedPR.Files[i].Status = redact(redactedPR.Files[i].Status)
+		redactedPR.Files[i].SHA = redact(redactedPR.Files[i].SHA)
+	}
 	redactedPR.Diff = redact(redactedPR.Diff)
 	redactedEvidence := evidence
+	redactedEvidence.Mode = redact(redactedEvidence.Mode)
+	redactedEvidence.Strategy = redact(redactedEvidence.Strategy)
+	redactedEvidence.IndexWarning = redact(redactedEvidence.IndexWarning)
 	redactedEvidence.Docs = append([]RAGSource(nil), evidence.Docs...)
 	redactedEvidence.Code = append([]RAGSource(nil), evidence.Code...)
-	for i := range redactedEvidence.Docs {
-		redactedEvidence.Docs[i].Text = redact(redactedEvidence.Docs[i].Text)
+	redactSources := func(sources []RAGSource) {
+		for i := range sources {
+			sources[i].Kind = redact(sources[i].Kind)
+			sources[i].ChunkID = redact(sources[i].ChunkID)
+			sources[i].Path = redact(sources[i].Path)
+			sources[i].Section = redact(sources[i].Section)
+			sources[i].Text = redact(sources[i].Text)
+		}
 	}
-	for i := range redactedEvidence.Code {
-		redactedEvidence.Code[i].Text = redact(redactedEvidence.Code[i].Text)
-	}
+	redactSources(redactedEvidence.Docs)
+	redactSources(redactedEvidence.Code)
 
 	payload := struct {
 		Task        string      `json:"task"`
@@ -211,14 +231,17 @@ func reviewPayload(pr PullRequest, evidence RAGEvidence) ([]byte, []string, erro
 	}
 	data, err := json.Marshal(payload)
 	if err != nil {
-		return nil, nil, fmt.Errorf("encode review payload: %w", err)
+		return nil, PullRequest{}, nil, fmt.Errorf("encode review payload: %w", err)
+	}
+	if remaining := validation.DetectSecrets(string(data)); len(remaining) > 0 {
+		return nil, PullRequest{}, nil, fmt.Errorf("review payload still contains secret-like data after redaction: %s", validation.FindingTypes(remaining))
 	}
 	types := make([]string, 0, len(redactionSet))
 	for findingType := range redactionSet {
 		types = append(types, findingType)
 	}
 	sort.Strings(types)
-	return data, types, nil
+	return data, redactedPR, types, nil
 }
 
 func decodeReview(raw string, pr PullRequest, maxFindings int) (Review, error) {

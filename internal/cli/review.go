@@ -59,7 +59,7 @@ func reviewCommand(opts *globalOptions) *cobra.Command {
 			}
 			display := result.Markdown
 			if prOpts.Publish {
-				publication, err := client.PublishReview(cmd.Context(), repository, prOpts.Number, result.PullRequest.HeadSHA, result.Markdown)
+				publication, err := client.PublishReview(cmd.Context(), repository, prOpts.Number, result.PullRequest.BaseSHA, result.PullRequest.HeadSHA, result.Markdown)
 				if err != nil {
 					return app.NewError(app.CategoryInternal, "review_publish_failed", err.Error(), err)
 				}
@@ -131,6 +131,19 @@ func runPullRequestReview(ctx context.Context, rt *runtime, repository string, n
 	if err != nil {
 		return review.Result{}, nil, app.NewError(app.CategoryValidation, "review_workspace", "review requires a Git workspace", err)
 	}
+	workspaceRepository, err := githubRepositoryForGitRoot(ctx, workspace)
+	if err != nil {
+		return review.Result{}, nil, app.ErrorWithHint(app.CategoryValidation, "review_workspace_origin", "review requires a GitHub origin for the current workspace", "configure remote.origin.url for this checkout", err)
+	}
+	targetRepository, _, err := review.ParseTarget(strings.TrimSpace(repository)+"#1", "")
+	if err != nil {
+		return review.Result{}, nil, app.NewError(app.CategoryValidation, "review_target_invalid", err.Error(), err)
+	}
+	if !strings.EqualFold(targetRepository, workspaceRepository) {
+		message := fmt.Sprintf("review target %s does not match workspace origin %s", targetRepository, workspaceRepository)
+		return review.Result{}, nil, app.ErrorWithHint(app.CategoryValidation, "review_workspace_mismatch", message, "run cw from the matching repository checkout or review a PR from the current origin", nil)
+	}
+	repository = workspaceRepository
 	token := firstNonEmpty(os.Getenv("GITHUB_TOKEN"), os.Getenv("GH_TOKEN"))
 	client := review.NewGitHubClient(token)
 	embeddingModel := firstNonEmpty(rt.Config.RAG.Model, rag.DefaultModel)
@@ -172,6 +185,10 @@ func githubRepositoryForWorkspace(ctx context.Context) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	return githubRepositoryForGitRoot(ctx, root)
+}
+
+func githubRepositoryForGitRoot(ctx context.Context, root string) (string, error) {
 	callCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(callCtx, "git", "config", "--get", "remote.origin.url")
