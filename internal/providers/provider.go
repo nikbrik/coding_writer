@@ -14,6 +14,7 @@ const (
 	PurposeClassifier CompletionPurpose = "classifier"
 	PurposeValidator  CompletionPurpose = "validator"
 	PurposeRouter     CompletionPurpose = "router"
+	PurposeReview     CompletionPurpose = "review"
 )
 
 type InferenceSettings struct {
@@ -79,7 +80,7 @@ func ollamaNumCtxFromRequest(req CompletionRequest) int {
 }
 
 func applyInferencePolicy(ctx context.Context, req CompletionRequest) CompletionRequest {
-	if req.Purpose == PurposeRouter {
+	if req.Purpose == PurposeRouter || req.Purpose == PurposeReview {
 		return req
 	}
 	policy, ok := InferencePolicyFromContext(ctx)

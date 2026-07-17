@@ -214,6 +214,35 @@ Git-факта TUI timeline показывает MCP tool call/result. Если 
 index отсутствует, `/help <вопрос>` останавливается с подсказкой `/rag setup`;
 он не скачивает модели и не строит index без approval.
 
+## Автоматическое ревью pull request
+
+`/review pr <number|URL|owner/repo#number>` запускает тот же production path,
+который использует GitHub Actions. `cw` получает PR metadata, changed files и
+unified diff через GitHub REST, добавляет RAG-контекст отдельно из документации
+и кода workspace, затем показывает evidence-based ревью:
+
+- потенциальные баги;
+- архитектурные проблемы;
+- рекомендации.
+
+```text
+/rag index
+/review pr https://github.com/nikbrik/coding_writer/pull/1
+```
+
+В выводе видны repository, PR URL, base/head SHA, число файлов, размер/truncation
+diff, RAG mode и точные docs/code sources, provider/model. Fake provider для этой
+команды запрещён.
+
+Workflow `.github/workflows/ai-pr-review.yml` запускается на новом/обновлённом
+PR в `main`. Он выполняет только trusted code из default branch; head PR не
+checkout-ится и не запускается. Diff остаётся недоверенными данными. Для live LLM
+нужно один раз добавить repository Actions secret `OPENROUTER_API_KEY`. Trusted
+authors запускаются автоматически; внешний PR требует maintainer label
+`ai-review`, чтобы outsider не тратил LLM budget. Повторный запуск обновляет один
+comment `Coding Writer AI Review`, а job summary хранит тот же результат. Полный
+план и TUI acceptance: `docs/day32-ai-review-plan.md`.
+
 ## Как работает MCP
 
 MCP в `coding_writer` - это не отдельный режим и не ручной pipeline. Пользователь
