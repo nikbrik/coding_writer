@@ -63,10 +63,12 @@ Production request содержит:
 PR content недоверенный. Он никогда не превращается в shell argument, workflow
 script или исполняемый файл. Размер diff, число файлов, число RAG chunks и длина
 LLM result ограничены. Truncation явно показывается в TUI/comment; частичное ревью
-не маскируется под полное. До LLM редактируются secret-like значения во всех
-строковых полях: title/body/diff, changed-file path/previous filename/status/SHA
-и RAG path/section/chunk metadata/text. Локальная validation использует тот же
-sanitized snapshot, поэтому redacted path остаётся проверяемым evidence.
+не маскируется под полное. До LLM serialized payload разбирается как JSON tree:
+secret-like значения редактируются во всех string values и map keys, включая
+будущие поля структур. Key collisions, typed rehydrate mismatch или остаточный
+secret detector finding останавливают отправку fail-closed. Локальная validation
+использует тот же sanitized typed snapshot, поэтому redacted path остаётся
+проверяемым evidence.
 
 ## RAG: документация и код
 
