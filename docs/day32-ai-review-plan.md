@@ -151,6 +151,20 @@ secret для live LLM и write token для comment. При этом:
 - [x] TUI-first driver, visible provenance и live acceptance evidence.
 - [x] Version bump, build, self-review, `/evolve` dry-run.
 
+## Remote acceptance через GitHub
+
+После публикации workflow в `main` проверка идёт на отдельном ready PR с
+реальными GitHub events и repository secret:
+
+1. Event `opened` должен запустить `Coding Writer AI PR Review`.
+2. Job summary и единственный bot comment должны содержать PR provenance,
+   changed files, diff, docs/code RAG sources и три обязательных review-раздела.
+3. Новый commit в том же PR должен запустить event `synchronize`.
+4. Второй run обязан обновить comment с тем же GitHub comment ID, а не создать
+   дубликат; head SHA и generated timestamp должны измениться.
+5. После merge локальный `main` синхронизируется с `origin/main`, `cw`
+   пересобирается и полный TUI acceptance повторяется на опубликованном snapshot.
+
 ## Реальный acceptance через TUI
 
 Используется существующий реальный PR:
