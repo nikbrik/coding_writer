@@ -267,6 +267,7 @@ func decodeReview(raw string, pr PullRequest, maxFindings int) (Review, error) {
 	for _, file := range pr.Files {
 		changed[filepath.ToSlash(strings.TrimSpace(file.Path))] = true
 	}
+	out = normalizeReviewLocations(out, changed)
 	diffLines := unifiedDiffNewLines(pr.Diff)
 	sections := []struct {
 		name     string
@@ -287,6 +288,21 @@ func decodeReview(raw string, pr PullRequest, maxFindings int) (Review, error) {
 		}
 	}
 	return sanitizeReview(out), nil
+}
+
+func normalizeReviewLocations(in Review, changed map[string]bool) Review {
+	normalize := func(findings []Finding) {
+		for i := range findings {
+			path := filepath.ToSlash(strings.TrimSpace(findings[i].Path))
+			if findings[i].Line == 0 && path != "" && !unsafeReviewPath(path) && !changed[path] {
+				findings[i].Path = ""
+			}
+		}
+	}
+	normalize(in.PotentialBugs)
+	normalize(in.ArchitectureProblems)
+	normalize(in.Recommendations)
+	return in
 }
 
 func ensureJSONEOF(decoder *json.Decoder) error {
@@ -321,7 +337,7 @@ func validateFinding(f Finding, changed map[string]bool, diffLines map[string]ma
 	}
 	path := filepath.ToSlash(strings.TrimSpace(f.Path))
 	if path != "" {
-		if filepath.IsAbs(path) || path == ".." || strings.HasPrefix(path, "../") {
+		if unsafeReviewPath(path) {
 			return errors.New("path must be repository-relative")
 		}
 		if !changed[path] {
@@ -340,6 +356,18 @@ func validateFinding(f Finding, changed map[string]bool, diffLines map[string]ma
 		}
 	}
 	return nil
+}
+
+func unsafeReviewPath(path string) bool {
+	if filepath.IsAbs(path) {
+		return true
+	}
+	for _, segment := range strings.Split(filepath.ToSlash(path), "/") {
+		if segment == "." || segment == ".." {
+			return true
+		}
+	}
+	return false
 }
 
 func unifiedDiffNewLines(diff string) map[string]map[int]bool {
