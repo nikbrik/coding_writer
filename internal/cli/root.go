@@ -168,7 +168,7 @@ func newRootCommandForInvocation(opts *globalOptions, invocation string) *cobra.
 		cmd.Flags().BoolVar(&topChat.RenderPrompt, "render-prompt", false, "render prompt without provider call")
 		cmd.Flags().StringVar(&topChat.Verify, "verify", "", "run verification command and pass trusted evidence to validation")
 	}
-	cmd.AddCommand(initCommand(opts), chatCommand(opts), profilesCommand(opts), memoryCommand(opts), invariantsCommand(opts), taskCommand(opts), processCommand(opts), privacyCommand(opts), mcpCommand(opts), ollamaCommand(opts))
+	cmd.AddCommand(initCommand(opts), chatCommand(opts), profilesCommand(opts), memoryCommand(opts), invariantsCommand(opts), taskCommand(opts), processCommand(opts), privacyCommand(opts), mcpCommand(opts), ollamaCommand(opts), reviewCommand(opts))
 	return cmd
 }
 
@@ -5340,6 +5340,8 @@ func handleSlashResult(ctx context.Context, diag io.Writer, rt *runtime, session
 		return handleMCPSlashResult(ctx, rt, parts)
 	case "/rag":
 		return handleRAGSlashResult(ctx, rt, parts)
+	case "/review":
+		return handleReviewSlashResult(ctx, diag, rt, parts)
 	case "/optimize":
 		return handleOptimizeSlashResult(rt, parts)
 	default:
@@ -5598,6 +5600,9 @@ RAG:
   /rag reset model             remove local embedding model after approval
   /rag delete                  remove local RAG stack after approval
   /rag on|off                  enable or disable automatic RAG context
+Code review:
+  /review pr <number|URL|owner/repo#number>
+                                review a real GitHub PR with diff + docs/code RAG
 Utility:
   /memory <short|work|long>    list memory layer
   /memory propose              propose memory from latest exchange

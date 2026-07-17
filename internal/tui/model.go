@@ -1391,6 +1391,7 @@ func slashCommandCatalog() []slashCommandItem {
 		{Command: "/rag delete", Description: "delete local RAG stack"},
 		{Command: "/rag on", Description: "enable automatic RAG context"},
 		{Command: "/rag off", Description: "disable automatic RAG context"},
+		{Command: "/review pr <number|URL|owner/repo#number>", Description: "review real GitHub PR with RAG"},
 		{Command: "/process audit", Description: "show process audit"},
 		{Command: "/memory <short|work|long>", Description: "show memory layer"},
 		{Command: "/memory propose", Description: "propose memory from latest exchange"},
