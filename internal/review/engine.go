@@ -99,7 +99,7 @@ func (s Service) Run(ctx context.Context, repository string, number int) (Result
 		return Result{}, errors.New("RAG context must contain documentation and code")
 	}
 
-	payload, reviewInput, redactionTypes, err := reviewPayload(pr, ragEvidence)
+	payload, reviewInput, reviewRAG, redactionTypes, err := reviewPayload(pr, ragEvidence)
 	if err != nil {
 		return Result{}, err
 	}
@@ -127,7 +127,7 @@ func (s Service) Run(ctx context.Context, repository string, number int) (Result
 		if err != nil {
 			return Result{}, fmt.Errorf("generate review: %w", err)
 		}
-		parsed, err = decodeReview(completion.Message.Content, reviewInput, maxFindings)
+		parsed, err = decodeReview(completion.Message.Content, reviewInput, reviewRAG, maxFindings)
 		if err == nil {
 			now := time.Now().UTC()
 			if s.Now != nil {
@@ -166,7 +166,7 @@ SANITIZATION: [REDACTED_SECRET] is an intentional local replacement for secret-l
 
 EVIDENCE: potential bugs must identify a concrete failure path supported by the diff or RAG context. Architecture findings must identify a concrete boundary, ownership, dependency, state, security, or maintainability problem. Recommendations may include lower-risk improvements. Do not invent files, lines, APIs, behavior, or test results. Empty arrays are correct when evidence is insufficient.
 
-OUTPUT: return one strict JSON object and no Markdown or prose outside it. Required keys: summary, potential_bugs, architecture_problems, recommendations. Each array item must contain exactly severity, title, path, line, evidence, impact, recommendation. severity is high, medium, or low. path must be an exact changed-file path or empty for a repository-wide recommendation. line is a positive changed-file line present in the supplied unified-diff hunk when known, otherwise 0. Keep every field concise so the rendered review fits a 60 KiB GitHub comment. Write all human-facing text in Russian.`
+OUTPUT: return one strict JSON object and no Markdown or prose outside it. Required keys: summary, potential_bugs, architecture_problems, recommendations. Each array item must contain exactly severity, title, path, line, evidence, impact, recommendation. severity is high, medium, or low. path must be an exact changed-file path, an exact supplied RAG source path, or empty for a repository-wide recommendation. line may be positive only when it is present in the supplied unified-diff hunk for that changed file or inside the supplied RAG source line range; otherwise use 0. Keep every field concise so the rendered review fits a 60 KiB GitHub comment. Write all human-facing text in Russian.`
 	if priorErr != nil {
 		system += "\n\nThe previous response failed local schema validation: " + oneLine(priorErr.Error(), 600) + ". Return a corrected full JSON object."
 	}
@@ -176,7 +176,7 @@ OUTPUT: return one strict JSON object and no Markdown or prose outside it. Requi
 	}
 }
 
-func reviewPayload(pr PullRequest, evidence RAGEvidence) ([]byte, PullRequest, []string, error) {
+func reviewPayload(pr PullRequest, evidence RAGEvidence) ([]byte, PullRequest, RAGEvidence, []string, error) {
 	redactionSet := map[string]bool{}
 	redact := func(value string) string {
 		redacted, findings := validation.RedactText(value)
@@ -231,20 +231,20 @@ func reviewPayload(pr PullRequest, evidence RAGEvidence) ([]byte, PullRequest, [
 	}
 	data, err := json.Marshal(payload)
 	if err != nil {
-		return nil, PullRequest{}, nil, fmt.Errorf("encode review payload: %w", err)
+		return nil, PullRequest{}, RAGEvidence{}, nil, fmt.Errorf("encode review payload: %w", err)
 	}
 	if remaining := validation.DetectSecrets(string(data)); len(remaining) > 0 {
-		return nil, PullRequest{}, nil, fmt.Errorf("review payload still contains secret-like data after redaction: %s", validation.FindingTypes(remaining))
+		return nil, PullRequest{}, RAGEvidence{}, nil, fmt.Errorf("review payload still contains secret-like data after redaction: %s", validation.FindingTypes(remaining))
 	}
 	types := make([]string, 0, len(redactionSet))
 	for findingType := range redactionSet {
 		types = append(types, findingType)
 	}
 	sort.Strings(types)
-	return data, redactedPR, types, nil
+	return data, redactedPR, redactedEvidence, types, nil
 }
 
-func decodeReview(raw string, pr PullRequest, maxFindings int) (Review, error) {
+func decodeReview(raw string, pr PullRequest, evidence RAGEvidence, maxFindings int) (Review, error) {
 	if err := validateReviewJSONKeys([]byte(strings.TrimSpace(raw))); err != nil {
 		return Review{}, err
 	}
@@ -267,7 +267,8 @@ func decodeReview(raw string, pr PullRequest, maxFindings int) (Review, error) {
 	for _, file := range pr.Files {
 		changed[filepath.ToSlash(strings.TrimSpace(file.Path))] = true
 	}
-	out = normalizeReviewLocations(out, changed)
+	ragLines := reviewRAGLineRanges(evidence)
+	out = normalizeReviewLocations(out, changed, ragLines)
 	diffLines := unifiedDiffNewLines(pr.Diff)
 	sections := []struct {
 		name     string
@@ -282,7 +283,7 @@ func decodeReview(raw string, pr PullRequest, maxFindings int) (Review, error) {
 			return Review{}, fmt.Errorf("%s exceeds %d findings", section.name, maxFindings)
 		}
 		for i, finding := range section.findings {
-			if err := validateFinding(finding, changed, diffLines); err != nil {
+			if err := validateFinding(finding, changed, diffLines, ragLines); err != nil {
 				return Review{}, fmt.Errorf("%s[%d]: %w", section.name, i, err)
 			}
 		}
@@ -290,11 +291,12 @@ func decodeReview(raw string, pr PullRequest, maxFindings int) (Review, error) {
 	return sanitizeReview(out), nil
 }
 
-func normalizeReviewLocations(in Review, changed map[string]bool) Review {
+func normalizeReviewLocations(in Review, changed map[string]bool, ragLines map[string][]reviewLineRange) Review {
 	normalize := func(findings []Finding) {
 		for i := range findings {
 			path := filepath.ToSlash(strings.TrimSpace(findings[i].Path))
-			if findings[i].Line == 0 && path != "" && !unsafeReviewPath(path) && !changed[path] {
+			_, ragPath := ragLines[path]
+			if findings[i].Line == 0 && path != "" && !unsafeReviewPath(path) && !changed[path] && !ragPath {
 				findings[i].Path = ""
 			}
 		}
@@ -303,6 +305,32 @@ func normalizeReviewLocations(in Review, changed map[string]bool) Review {
 	normalize(in.ArchitectureProblems)
 	normalize(in.Recommendations)
 	return in
+}
+
+type reviewLineRange struct {
+	Start int
+	End   int
+}
+
+func reviewRAGLineRanges(evidence RAGEvidence) map[string][]reviewLineRange {
+	result := map[string][]reviewLineRange{}
+	add := func(sources []RAGSource) {
+		for _, source := range sources {
+			path := filepath.ToSlash(strings.TrimSpace(source.Path))
+			if path == "" {
+				continue
+			}
+			if _, exists := result[path]; !exists {
+				result[path] = nil
+			}
+			if source.StartLine > 0 && source.EndLine >= source.StartLine {
+				result[path] = append(result[path], reviewLineRange{Start: source.StartLine, End: source.EndLine})
+			}
+		}
+	}
+	add(evidence.Docs)
+	add(evidence.Code)
+	return result
 }
 
 func ensureJSONEOF(decoder *json.Decoder) error {
@@ -316,7 +344,7 @@ func ensureJSONEOF(decoder *json.Decoder) error {
 	return nil
 }
 
-func validateFinding(f Finding, changed map[string]bool, diffLines map[string]map[int]bool) error {
+func validateFinding(f Finding, changed map[string]bool, diffLines map[string]map[int]bool, ragLines map[string][]reviewLineRange) error {
 	switch f.Severity {
 	case "high", "medium", "low":
 	default:
@@ -340,8 +368,9 @@ func validateFinding(f Finding, changed map[string]bool, diffLines map[string]ma
 		if unsafeReviewPath(path) {
 			return errors.New("path must be repository-relative")
 		}
-		if !changed[path] {
-			return fmt.Errorf("path is not a changed file: %s", path)
+		_, ragPath := ragLines[path]
+		if !changed[path] && !ragPath {
+			return fmt.Errorf("path is neither a changed file nor a supplied RAG source: %s", path)
 		}
 	}
 	if f.Line < 0 {
@@ -351,8 +380,15 @@ func validateFinding(f Finding, changed map[string]bool, diffLines map[string]ma
 		if path == "" {
 			return errors.New("positive line requires a changed-file path")
 		}
-		if !diffLines[path][f.Line] {
-			return fmt.Errorf("line %d is not present in a unified-diff hunk for %s", f.Line, path)
+		lineInRAG := false
+		for _, lineRange := range ragLines[path] {
+			if f.Line >= lineRange.Start && f.Line <= lineRange.End {
+				lineInRAG = true
+				break
+			}
+		}
+		if !diffLines[path][f.Line] && !lineInRAG {
+			return fmt.Errorf("line %d is neither present in a unified-diff hunk nor a supplied RAG source range for %s", f.Line, path)
 		}
 	}
 	return nil
