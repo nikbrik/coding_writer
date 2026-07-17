@@ -356,4 +356,42 @@ Keep `.llm-review/` ignored in repo `.gitignore`; do not stage review cache file
 - 2026-06-27 `/review extreme -n 1` created `.llm-review/cache/symbol_index/*.json` as untracked files until `.gitignore` was updated.
 
 ---
+## 2026-07-17 | github-action-trusted-bootstrap
+**Тип**: pattern
+**Модуль**: GitHub Actions / AI review
+**Приоритет**: MEDIUM
+**Recurrence-Count**: 1
+
+### Суть
+Новый privileged workflow на `pull_request_target` не может надёжно доказать собственную PR-версию: GitHub выполняет trusted workflow с default branch. Сначала нужно опубликовать trusted workflow в default branch, затем проверять его отдельным acceptance PR.
+
+### Когда важно
+Когда добавляется или существенно меняется PR workflow с repository secrets, write-capable token или исполнением кода из trusted checkout.
+
+### Применение
+Сначала слить минимальный trusted workflow в default branch. Затем открыть отдельный non-draft acceptance PR и доказать `opened`/`synchronize`; финальную версию дополнительно проверить через `workflow_dispatch` на точном default-branch SHA.
+
+### Evidence
+- 2026-07-17 Day 32 потребовал отдельный acceptance PR после публикации trusted `pull_request_target` workflow; реальные `opened`, `synchronize` и финальный dispatch подтвердили поведение.
+
+---
+## 2026-07-17 | rag-review-location-contract
+**Тип**: pattern
+**Модуль**: AI review / RAG validation
+**Приоритет**: MEDIUM
+**Recurrence-Count**: 1
+
+### Суть
+Evidence-based AI review может обоснованно ссылаться как на изменённые строки PR diff, так и на точные источники переданного RAG-контекста. Output validator должен моделировать оба источника, иначе валидное live-review будет отклонено.
+
+### Когда важно
+Когда strict schema проверяет `path`/`line` findings, а prompt разрешает модели использовать changed files вместе с документацией или кодом из RAG.
+
+### Применение
+Принимать path только из changed files или точных supplied RAG sources. Положительную line принимать только на new-side diff line либо внутри точного supplied RAG range; неизвестные и небезопасные locations отклонять fail-closed.
+
+### Evidence
+- 2026-07-17 Day 32 live model сослалась на реальный RAG-код, но changed-file-only validator отклонил ответ; контракт исправлен и подтверждён повторным GitHub Action/TUI прогоном.
+
+---
 <!-- LEARNINGS:END -->

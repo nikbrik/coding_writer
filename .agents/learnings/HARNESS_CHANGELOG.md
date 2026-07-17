@@ -106,4 +106,10 @@
 **Reason**: Enforced versioning rule wiring and captured Go cache behavior for `scripts/build-cw.sh`.
 
 ---
+## 2026-07-17 | Day 32 GitHub AI review
+**Applied**: LEARNING-001, LEARNING-002, ERROR-001
+**Files**: .agents/learnings/LEARNINGS.md, .agents/learnings/ERRORS.md
+**Reason**: Captured trusted workflow bootstrap, RAG location validation, and least-privilege setup-go cache lessons from real GitHub/TUI acceptance.
+
+---
 <!-- HARNESS-CHANGELOG:END -->

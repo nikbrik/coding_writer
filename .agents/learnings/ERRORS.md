@@ -76,4 +76,16 @@
 - 2026-06-27 Day 19 real TUI initially failed MCP tool discovery because `github-api` pointed to an old Go test helper; removing the stale server and making tool discovery tolerate one broken server restored the Day 19 MCP pipeline.
 
 ---
+## 2026-07-17 | setup-go-least-privilege-cache
+**Pattern-Key**: setup-go-least-privilege-cache
+**Команда**: `actions/setup-go` in a least-privilege `pull_request_target` workflow
+**Симптом**: Post-job cache save emits warnings or fails because the workflow token has no Actions cache write scope.
+**Причина**: `actions/setup-go` enables dependency caching by default, while the trusted review workflow intentionally grants only `contents: read` and `pull-requests: write`.
+**Fix**: Set `cache: false` when caching is optional; do not widen workflow token permissions only to remove cache warnings.
+**Статус**: resolved
+
+### Evidence
+- 2026-07-17 Day 32 final trusted workflow dispatch completed with empty annotations after disabling setup-go cache and preserving least-privilege permissions.
+
+---
 <!-- ERRORS:END -->
