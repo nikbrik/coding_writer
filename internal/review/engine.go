@@ -46,6 +46,12 @@ type Review struct {
 	Recommendations      []Finding `json:"recommendations"`
 }
 
+type reviewModelPayload struct {
+	Task        string      `json:"task"`
+	PullRequest PullRequest `json:"pull_request"`
+	RAG         RAGEvidence `json:"rag"`
+}
+
 type Result struct {
 	PullRequest     PullRequest `json:"pull_request"`
 	RAG             RAGEvidence `json:"rag"`
@@ -186,62 +192,93 @@ func reviewPayload(pr PullRequest, evidence RAGEvidence) ([]byte, PullRequest, R
 		return redacted
 	}
 
-	redactedPR := pr
-	redactedPR.Repository = redact(redactedPR.Repository)
-	redactedPR.URL = redact(redactedPR.URL)
-	redactedPR.Title = redact(redactedPR.Title)
-	redactedPR.Body = redact(redactedPR.Body)
-	redactedPR.State = redact(redactedPR.State)
-	redactedPR.BaseSHA = redact(redactedPR.BaseSHA)
-	redactedPR.HeadSHA = redact(redactedPR.HeadSHA)
-	redactedPR.Files = append([]PRFile(nil), pr.Files...)
-	for i := range redactedPR.Files {
-		redactedPR.Files[i].Path = redact(redactedPR.Files[i].Path)
-		redactedPR.Files[i].PreviousFilename = redact(redactedPR.Files[i].PreviousFilename)
-		redactedPR.Files[i].Status = redact(redactedPR.Files[i].Status)
-		redactedPR.Files[i].SHA = redact(redactedPR.Files[i].SHA)
-	}
-	redactedPR.Diff = redact(redactedPR.Diff)
-	redactedEvidence := evidence
-	redactedEvidence.Mode = redact(redactedEvidence.Mode)
-	redactedEvidence.Strategy = redact(redactedEvidence.Strategy)
-	redactedEvidence.IndexWarning = redact(redactedEvidence.IndexWarning)
-	redactedEvidence.Docs = append([]RAGSource(nil), evidence.Docs...)
-	redactedEvidence.Code = append([]RAGSource(nil), evidence.Code...)
-	redactSources := func(sources []RAGSource) {
-		for i := range sources {
-			sources[i].Kind = redact(sources[i].Kind)
-			sources[i].ChunkID = redact(sources[i].ChunkID)
-			sources[i].Path = redact(sources[i].Path)
-			sources[i].Section = redact(sources[i].Section)
-			sources[i].Text = redact(sources[i].Text)
-		}
-	}
-	redactSources(redactedEvidence.Docs)
-	redactSources(redactedEvidence.Code)
-
-	payload := struct {
-		Task        string      `json:"task"`
-		PullRequest PullRequest `json:"pull_request"`
-		RAG         RAGEvidence `json:"rag"`
-	}{
+	payload := reviewModelPayload{
 		Task:        "Find evidence-backed potential bugs and architectural problems, then give actionable recommendations.",
-		PullRequest: redactedPR,
-		RAG:         redactedEvidence,
+		PullRequest: pr,
+		RAG:         evidence,
 	}
-	data, err := json.Marshal(payload)
+	raw, err := json.Marshal(payload)
 	if err != nil {
 		return nil, PullRequest{}, RAGEvidence{}, nil, fmt.Errorf("encode review payload: %w", err)
 	}
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	decoder.UseNumber()
+	var tree any
+	if err := decoder.Decode(&tree); err != nil {
+		return nil, PullRequest{}, RAGEvidence{}, nil, fmt.Errorf("decode review payload tree: %w", err)
+	}
+	if err := ensureJSONEOF(decoder); err != nil {
+		return nil, PullRequest{}, RAGEvidence{}, nil, fmt.Errorf("decode review payload tree: %w", err)
+	}
+	redactedTree, err := redactReviewJSONTree(tree, redact)
+	if err != nil {
+		return nil, PullRequest{}, RAGEvidence{}, nil, err
+	}
+	data, err := json.Marshal(redactedTree)
+	if err != nil {
+		return nil, PullRequest{}, RAGEvidence{}, nil, fmt.Errorf("encode sanitized review payload: %w", err)
+	}
 	if remaining := validation.DetectSecrets(string(data)); len(remaining) > 0 {
 		return nil, PullRequest{}, RAGEvidence{}, nil, fmt.Errorf("review payload still contains secret-like data after redaction: %s", validation.FindingTypes(remaining))
+	}
+	typedDecoder := json.NewDecoder(bytes.NewReader(data))
+	typedDecoder.DisallowUnknownFields()
+	var redacted reviewModelPayload
+	if err := typedDecoder.Decode(&redacted); err != nil {
+		return nil, PullRequest{}, RAGEvidence{}, nil, fmt.Errorf("decode sanitized review payload: %w", err)
+	}
+	if err := ensureJSONEOF(typedDecoder); err != nil {
+		return nil, PullRequest{}, RAGEvidence{}, nil, fmt.Errorf("decode sanitized review payload: %w", err)
 	}
 	types := make([]string, 0, len(redactionSet))
 	for findingType := range redactionSet {
 		types = append(types, findingType)
 	}
 	sort.Strings(types)
-	return data, redactedPR, redactedEvidence, types, nil
+	return data, redacted.PullRequest, redacted.RAG, types, nil
+}
+
+func redactReviewJSONTree(value any, redact func(string) string) (any, error) {
+	switch typed := value.(type) {
+	case string:
+		return redact(typed), nil
+	case []any:
+		out := make([]any, len(typed))
+		for i, item := range typed {
+			redacted, err := redactReviewJSONTree(item, redact)
+			if err != nil {
+				return nil, err
+			}
+			out[i] = redacted
+		}
+		return out, nil
+	case map[string]any:
+		type entry struct {
+			key   string
+			value any
+		}
+		entries := make([]entry, 0, len(typed))
+		seen := make(map[string]bool, len(typed))
+		for key, item := range typed {
+			redactedKey := redact(key)
+			if seen[redactedKey] {
+				return nil, errors.New("review payload keys collide after secret redaction")
+			}
+			seen[redactedKey] = true
+			redactedValue, err := redactReviewJSONTree(item, redact)
+			if err != nil {
+				return nil, err
+			}
+			entries = append(entries, entry{key: redactedKey, value: redactedValue})
+		}
+		out := make(map[string]any, len(entries))
+		for _, item := range entries {
+			out[item.key] = item.value
+		}
+		return out, nil
+	default:
+		return value, nil
+	}
 }
 
 func decodeReview(raw string, pr PullRequest, evidence RAGEvidence, maxFindings int) (Review, error) {
