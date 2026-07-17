@@ -165,6 +165,13 @@ secret для live LLM и write token для comment. При этом:
 5. После merge локальный `main` синхронизируется с `origin/main`, `cw`
    пересобирается и полный TUI acceptance повторяется на опубликованном snapshot.
 
+Первый remote proof (`opened`):
+
+- PR: `https://github.com/nikbrik/coding_writer/pull/3`;
+- run: `https://github.com/nikbrik/coding_writer/actions/runs/29576517180` — success;
+- managed comment: `https://github.com/nikbrik/coding_writer/pull/3#issuecomment-5002697048`;
+- comment ID: `5002697048`, head SHA: `919d1025a28d935c3c5a2539c7509a0a06b5eb93`.
+
 ## Реальный acceptance через TUI
 
 Используется существующий реальный PR:
