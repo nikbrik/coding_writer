@@ -63,7 +63,10 @@ Production request содержит:
 PR content недоверенный. Он никогда не превращается в shell argument, workflow
 script или исполняемый файл. Размер diff, число файлов, число RAG chunks и длина
 LLM result ограничены. Truncation явно показывается в TUI/comment; частичное ревью
-не маскируется под полное. Найденные secret-like значения редактируются до LLM.
+не маскируется под полное. До LLM редактируются secret-like значения во всех
+строковых полях: title/body/diff, changed-file path/previous filename/status/SHA
+и RAG path/section/chunk metadata/text. Локальная validation использует тот же
+sanitized snapshot, поэтому redacted path остаётся проверяемым evidence.
 
 ## RAG: документация и код
 
@@ -78,6 +81,8 @@ Retriever переиспользует `internal/rag`:
    и code. Каждая группа имеет собственный лимит и provenance.
 4. Changed diff остаётся отдельным первичным evidence. RAG нужен для правил,
    архитектуры и surrounding code; он не заменяет diff.
+5. Target repository обязан совпадать с `remote.origin.url` текущего workspace;
+   смешивать diff одного repo с RAG corpus другого repo запрещено.
 
 ## LLM output contract
 
@@ -122,6 +127,8 @@ secret для live LLM и write token для comment. При этом:
 - автоматический paid call разрешён для `OWNER`/`MEMBER`/`COLLABORATOR`, а для
   outsider/fork — только после label `ai-review`;
 - trigger ограничен base branch `main`, которая и является trusted RAG checkout;
+- metadata/files/diff принимаются только как один стабильный base/head revision;
+- перед comment mutation и сразу после неё base/head проверяются повторно;
 - concurrency отменяет устаревшее ревью той же PR.
 
 Это соответствует рекомендациям GitHub по

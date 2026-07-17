@@ -219,7 +219,9 @@ index отсутствует, `/help <вопрос>` останавливает�
 `/review pr <number|URL|owner/repo#number>` запускает тот же production path,
 который использует GitHub Actions. `cw` получает PR metadata, changed files и
 unified diff через GitHub REST, добавляет RAG-контекст отдельно из документации
-и кода workspace, затем показывает evidence-based ревью:
+и кода workspace, затем показывает evidence-based ревью. Target repository
+должен совпадать с GitHub `origin` этого workspace — чужой diff нельзя смешивать
+с локальным RAG corpus:
 
 - потенциальные баги;
 - архитектурные проблемы;

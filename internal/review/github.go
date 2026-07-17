@@ -32,6 +32,7 @@ const (
 	maxMutationReplyBytes = 2 * 1024 * 1024
 	maxErrorBytes         = 64 * 1024
 	maxCommentPages       = 10
+	maxFetchAttempts      = 2
 	maxReviewCommentBytes = 60 * 1024
 	maxTargetLength       = 512
 )
@@ -58,33 +59,46 @@ func (c *GitHubClient) FetchPullRequest(ctx context.Context, repo string, number
 	if err := validateRepoAndNumber(repo, number); err != nil {
 		return PullRequest{}, err
 	}
-	metadata, err := c.fetchPullRequestMetadata(ctx, repo, number)
-	if err != nil {
-		return PullRequest{}, err
+	var lastDrift error
+	for attempt := 1; attempt <= maxFetchAttempts; attempt++ {
+		metadata, err := c.fetchPullRequestMetadata(ctx, repo, number)
+		if err != nil {
+			return PullRequest{}, err
+		}
+		files, filesTruncated, err := c.fetchPullRequestFiles(ctx, repo, number, metadata.ChangedFiles)
+		if err != nil {
+			return PullRequest{}, err
+		}
+		diff, diffBytes, diffTruncated, err := c.fetchPullRequestDiff(ctx, repo, number)
+		if err != nil {
+			return PullRequest{}, err
+		}
+		current, err := c.fetchPullRequestMetadata(ctx, repo, number)
+		if err != nil {
+			return PullRequest{}, err
+		}
+		if !samePullRequestRevision(metadata, current) {
+			lastDrift = fmt.Errorf("%w: pull request revision changed while fetching input (attempt %d)", ErrHeadChanged, attempt)
+			continue
+		}
+		current.Files = files
+		current.FilesTruncated = filesTruncated
+		current.Diff = diff
+		current.DiffBytes = diffBytes
+		current.DiffTruncated = diffTruncated
+		return current, nil
 	}
-	files, filesTruncated, err := c.fetchPullRequestFiles(ctx, repo, number, metadata.ChangedFiles)
-	if err != nil {
-		return PullRequest{}, err
-	}
-	diff, diffBytes, diffTruncated, err := c.fetchPullRequestDiff(ctx, repo, number)
-	if err != nil {
-		return PullRequest{}, err
-	}
-	metadata.Files = files
-	metadata.FilesTruncated = filesTruncated
-	metadata.Diff = diff
-	metadata.DiffBytes = diffBytes
-	metadata.DiffTruncated = diffTruncated
-	return metadata, nil
+	return PullRequest{}, lastDrift
 }
 
-func (c *GitHubClient) PublishReview(ctx context.Context, repo string, number int, expectedHeadSHA, markdown string) (PublishResult, error) {
+func (c *GitHubClient) PublishReview(ctx context.Context, repo string, number int, expectedBaseSHA, expectedHeadSHA, markdown string) (PublishResult, error) {
 	if err := validateRepoAndNumber(repo, number); err != nil {
 		return PublishResult{}, err
 	}
+	expectedBaseSHA = strings.TrimSpace(expectedBaseSHA)
 	expectedHeadSHA = strings.TrimSpace(expectedHeadSHA)
-	if !validGitSHA(expectedHeadSHA) {
-		return PublishResult{}, fmt.Errorf("expected head SHA must be a full 40 or 64 character hexadecimal SHA")
+	if !validGitSHA(expectedBaseSHA) || !validGitSHA(expectedHeadSHA) {
+		return PublishResult{}, fmt.Errorf("expected base and head SHAs must be full 40 or 64 character hexadecimal SHAs")
 	}
 	if strings.TrimSpace(c.Token) == "" {
 		return PublishResult{}, fmt.Errorf("GitHub token is required to publish a review")
@@ -93,15 +107,14 @@ func (c *GitHubClient) PublishReview(ctx context.Context, repo string, number in
 	if err != nil {
 		return PublishResult{}, err
 	}
-	metadata, err := c.fetchPullRequestMetadata(ctx, repo, number)
-	if err != nil {
+	if err := c.requireExpectedRevision(ctx, repo, number, expectedBaseSHA, expectedHeadSHA); err != nil {
 		return PublishResult{}, err
-	}
-	if !strings.EqualFold(metadata.HeadSHA, expectedHeadSHA) {
-		return PublishResult{}, fmt.Errorf("%w: expected %s, current %s", ErrHeadChanged, expectedHeadSHA, metadata.HeadSHA)
 	}
 	comment, found, err := c.findManagedComment(ctx, repo, number)
 	if err != nil {
+		return PublishResult{}, err
+	}
+	if err := c.requireExpectedRevision(ctx, repo, number, expectedBaseSHA, expectedHeadSHA); err != nil {
 		return PublishResult{}, err
 	}
 	if found {
@@ -109,13 +122,38 @@ func (c *GitHubClient) PublishReview(ctx context.Context, repo string, number in
 		if err != nil {
 			return PublishResult{}, err
 		}
+		if err := c.requireExpectedRevision(ctx, repo, number, expectedBaseSHA, expectedHeadSHA); err != nil {
+			return PublishResult{}, fmt.Errorf("managed comment %s updated before revision drift was detected: %w", updated.HTMLURL, err)
+		}
 		return PublishResult{CommentURL: updated.HTMLURL, Action: PublishActionUpdated}, nil
 	}
 	created, err := c.createComment(ctx, repo, number, body)
 	if err != nil {
 		return PublishResult{}, err
 	}
+	if err := c.requireExpectedRevision(ctx, repo, number, expectedBaseSHA, expectedHeadSHA); err != nil {
+		return PublishResult{}, fmt.Errorf("managed comment %s created before revision drift was detected: %w", created.HTMLURL, err)
+	}
 	return PublishResult{CommentURL: created.HTMLURL, Action: PublishActionCreated}, nil
+}
+
+func samePullRequestRevision(before, after PullRequest) bool {
+	return strings.EqualFold(before.BaseSHA, after.BaseSHA) &&
+		strings.EqualFold(before.HeadSHA, after.HeadSHA) &&
+		before.ChangedFiles == after.ChangedFiles &&
+		before.Additions == after.Additions &&
+		before.Deletions == after.Deletions
+}
+
+func (c *GitHubClient) requireExpectedRevision(ctx context.Context, repo string, number int, expectedBaseSHA, expectedHeadSHA string) error {
+	metadata, err := c.fetchPullRequestMetadata(ctx, repo, number)
+	if err != nil {
+		return err
+	}
+	if !strings.EqualFold(metadata.BaseSHA, expectedBaseSHA) || !strings.EqualFold(metadata.HeadSHA, expectedHeadSHA) {
+		return fmt.Errorf("%w: expected base/head %s/%s, current %s/%s", ErrHeadChanged, expectedBaseSHA, expectedHeadSHA, metadata.BaseSHA, metadata.HeadSHA)
+	}
+	return nil
 }
 
 // ParseTarget accepts owner/repo#123, #123 or 123 with a default repository,
