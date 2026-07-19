@@ -196,15 +196,18 @@ func (g *LifecycleGate) next(req LifecycleTransitionRequest) (app.TaskStage, str
 		}
 		return app.StageExecution, "current planning approved", true, nil
 	case app.StageExecution:
+		if strings.TrimSpace(state.PendingPatchSetID) != "" {
+			return state.Stage, "", false, app.NewError(app.CategoryValidation, "pending_patchset_resolution_required", "pending workspace patch must be applied or rejected before lifecycle transition", nil)
+		}
 		switch signal {
 		case SignalReadyForValidation:
 			if req.Parsed != nil && req.Parsed.Execution != nil {
-				if hasNonEmpty(req.Parsed.Execution.Blockers) || !g.hasBoundTrustedEvidence(state, req) || !hasNonEmpty(req.Parsed.Execution.ChangedArtifacts) || !hasNonEmpty(req.Parsed.Execution.Verification) {
+				if hasNonEmpty(req.Parsed.Execution.Blockers) || !g.hasBoundTrustedEvidence(state, req) || !hasExactNonEmpty(req.Parsed.Execution.ChangedArtifacts) || !hasNonEmpty(req.Parsed.Execution.Verification) {
 					return state.Stage, "", false, app.NewError(app.CategoryValidation, "transition_precondition_failed", "execution is not ready for validation", nil)
 				}
 			} else {
-				if strings.TrimSpace(state.LastAcceptedExecutionID) == "" && !g.hasBoundTrustedEvidence(state, req) {
-					return state.Stage, "", false, app.NewError(app.CategoryValidation, "transition_precondition_failed", "ready_for_validation requires accepted execution or trusted evidence", nil)
+				if !g.hasBoundTrustedEvidence(state, req) {
+					return state.Stage, "", false, app.NewError(app.CategoryValidation, "transition_precondition_failed", "ready_for_validation requires trusted evidence", nil)
 				}
 			}
 			return app.StageValidation, "execution ready for validation", true, nil

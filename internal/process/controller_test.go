@@ -217,6 +217,64 @@ func TestProcessControllerIgnoreCurrentTaskTreatsFreshChatAsNoTask(t *testing.T)
 	}
 }
 
+func TestProcessControllerChatRouteBlocksDirectWriteWithCurrentTask(t *testing.T) {
+	ctx := WithTurnRoute(context.Background(), DefaultTurnRoute())
+	ctrl, fake, _ := newTestController(t)
+	const taskTitle = "DO_NOT_ATTACH_FOCUSED_TASK"
+	if _, err := ctrl.Tasks.Start(taskTitle); err != nil {
+		t.Fatal(err)
+	}
+	writeTool := providers.ToolDefinition{
+		Type:       "function",
+		Permission: providers.ToolPermissionWrite,
+		Function: providers.ToolFunction{
+			Name:       "filesystem__write_file",
+			Parameters: map[string]any{"type": "object"},
+		},
+	}
+	runner := &fakeToolRunner{tools: []providers.ToolDefinition{writeTool}}
+	ctrl.ToolRunner = runner
+	fake.ChatResponses = []string{"detached answer"}
+	fake.ChatToolCalls = [][]app.ChatToolCall{{{
+		ID:   "call_write",
+		Type: "function",
+		Function: app.ChatToolCallFunction{
+			Name:      writeTool.Function.Name,
+			Arguments: `{"path":"report.md","content":"unsafe"}`,
+		},
+	}}}
+
+	res, err := ctrl.RunExchange(ctx, ExchangeInput{
+		SessionID:  "chat_route_with_focused_task",
+		Input:      "answer as detached chat",
+		ActionKind: ActionAnswerQuestion,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Answer != "detached answer" {
+		t.Fatalf("detached chat answer changed: %q", res.Answer)
+	}
+	if len(runner.calls) != 0 {
+		t.Fatalf("direct write ran while a current task existed: %+v", runner.calls)
+	}
+	for _, call := range fake.SnapshotCalls() {
+		if call.Purpose != providers.PurposeChat {
+			continue
+		}
+		for _, tool := range call.Tools {
+			if tool.Function.Name == writeTool.Function.Name {
+				t.Fatalf("direct write was exposed to detached chat: %+v", call.Tools)
+			}
+		}
+		for _, message := range call.Messages {
+			if strings.Contains(message.Content, taskTitle) {
+				t.Fatalf("focused task state leaked into detached chat prompt: %q", message.Content)
+			}
+		}
+	}
+}
+
 func TestProcessControllerInvariantInputConflictSkipsProvider(t *testing.T) {
 	ctx := context.Background()
 	ctrl, fake, _ := newTestController(t)
@@ -1269,12 +1327,12 @@ func TestProcessControllerRunsDay20MultiServerToolChain(t *testing.T) {
 	ctrl, fake, _ := newTestController(t)
 	ctrl.SemanticValidator = NewSemanticValidator(fake, "fake/model")
 	runner := &day19ToolRunner{tools: []providers.ToolDefinition{
-		{Type: "function", Function: providers.ToolFunction{Name: "github__search_repositories", Description: "Search repositories [MCP server=github permission=read approval=auto]", Parameters: map[string]any{"type": "object"}}},
-		{Type: "function", Function: providers.ToolFunction{Name: "context7__resolve-library-id", Description: "Resolve library [MCP server=context7 permission=read approval=auto]", Parameters: map[string]any{"type": "object"}}},
-		{Type: "function", Function: providers.ToolFunction{Name: "context7__get-library-docs", Description: "Fetch docs [MCP server=context7 permission=read approval=auto]", Parameters: map[string]any{"type": "object"}}},
-		{Type: "function", Function: providers.ToolFunction{Name: "playwright__browser_navigate", Description: "Navigate browser [MCP server=playwright permission=browser approval=auto]", Parameters: map[string]any{"type": "object"}}},
-		{Type: "function", Function: providers.ToolFunction{Name: "playwright__browser_snapshot", Description: "Snapshot page [MCP server=playwright permission=browser approval=auto]", Parameters: map[string]any{"type": "object"}}},
-		{Type: "function", Function: providers.ToolFunction{Name: "filesystem__write_file", Description: "Write report [MCP server=filesystem permission=write approval=auto] allowed_paths=.data/day20", Parameters: map[string]any{"type": "object"}}},
+		{Type: "function", Permission: providers.ToolPermissionRead, Function: providers.ToolFunction{Name: "github__search_repositories", Description: "Search repositories [MCP server=github permission=read approval=auto]", Parameters: map[string]any{"type": "object"}}},
+		{Type: "function", Permission: providers.ToolPermissionRead, Function: providers.ToolFunction{Name: "context7__resolve-library-id", Description: "Resolve library [MCP server=context7 permission=read approval=auto]", Parameters: map[string]any{"type": "object"}}},
+		{Type: "function", Permission: providers.ToolPermissionRead, Function: providers.ToolFunction{Name: "context7__get-library-docs", Description: "Fetch docs [MCP server=context7 permission=read approval=auto]", Parameters: map[string]any{"type": "object"}}},
+		{Type: "function", Permission: providers.ToolPermissionBrowser, Function: providers.ToolFunction{Name: "playwright__browser_navigate", Description: "Navigate browser [MCP server=playwright permission=browser approval=auto]", Parameters: map[string]any{"type": "object"}}},
+		{Type: "function", Permission: providers.ToolPermissionBrowser, Function: providers.ToolFunction{Name: "playwright__browser_snapshot", Description: "Snapshot page [MCP server=playwright permission=browser approval=auto]", Parameters: map[string]any{"type": "object"}}},
+		{Type: "function", Permission: providers.ToolPermissionWrite, Function: providers.ToolFunction{Name: "filesystem__write_file", Description: "Write report [MCP server=filesystem permission=write approval=auto] allowed_paths=.data/day20", Parameters: map[string]any{"type": "object"}}},
 	}, byName: map[string]string{
 		"github__search_repositories":  `{"server":"github","tool":"search_repositories","permission":"read","approval":"auto","isError":false,"parsed":{"query":"mcp coding agent","total_count":3}}`,
 		"context7__resolve-library-id": `{"server":"context7","tool":"resolve-library-id","permission":"read","approval":"auto","isError":false,"parsed":{"context7CompatibleLibraryID":"/microsoft/playwright"}}`,
@@ -2472,6 +2530,179 @@ func TestProcessControllerExecutionProgressUpdatesCurrentStep(t *testing.T) {
 	current, _ := ctrl.Tasks.Current()
 	if current.CurrentStep != "second" || len(current.CompletedSteps) != 1 || current.CompletedSteps[0] != "first" {
 		t.Fatalf("execution progress not persisted: %+v", current)
+	}
+}
+
+func TestProcessControllerStagingDoesNotAcceptOrAdvanceExecution(t *testing.T) {
+	ctx := context.Background()
+	ctrl, fake, _ := newTestController(t)
+	if _, err := ctrl.Tasks.Start("workspace task"); err != nil {
+		t.Fatal(err)
+	}
+	moveCurrentTaskToExecutionWithApprovedPlan(t, ctrl)
+	toolName := "project_workspace_deadbeef__stage_file_change"
+	ctrl.ToolRunner = &fakeToolRunner{
+		tools: []providers.ToolDefinition{{Type: "function", Trust: providers.ToolTrustWorkspaceStage, Function: providers.ToolFunction{Name: toolName}}},
+		errFn: func(call app.ChatToolCall) (string, bool) {
+			return `{"tool":"stage_file_change","isError":false,"parsed":{"staged":true,"path":"docs/map.md","workspace_written":false}}`, call.Function.Name == toolName
+		},
+	}
+	fake.ChatResponses = []string{"", `{"stage":"execution","summary":"PatchSet staged","deliverable":"","current_step":"first step","completed_steps":[],"next_step":"first step","changed_artifacts":["docs/map.md"],"verification":["pending user Apply"],"blockers":[],"next_signal":"continue_execution"}`}
+	fake.ChatToolCalls = [][]app.ChatToolCall{{{ID: "call_stage", Type: "function", Function: app.ChatToolCallFunction{Name: toolName, Arguments: `{"path":"docs/map.md","content":"map\n","if_sha256":"absent"}`}}}, nil}
+	fake.AllowEmptyChatResponses = true
+	res, err := ctrl.RunExchange(ctx, ExchangeInput{SessionID: "session_stage", Input: "create project map", ActionKind: ActionExecutePlanStep})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.StagedChanges) != 1 || res.StagedChanges[0].Path != "docs/map.md" {
+		t.Fatalf("staged change missing: %#v", res.StagedChanges)
+	}
+	state, err := ctrl.Tasks.Current()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if state.LastAcceptedExecutionID != "" || state.CurrentStep != "first step" || len(state.CompletedSteps) != 0 {
+		t.Fatalf("staging advanced execution before Apply: %+v", state)
+	}
+}
+
+func TestProcessControllerHistoricalPatchEvidenceDoesNotBlockNextStage(t *testing.T) {
+	ctx := context.Background()
+	ctrl, fake, dir := newTestController(t)
+	if _, err := ctrl.Tasks.Start("workspace task"); err != nil {
+		t.Fatal(err)
+	}
+	moveCurrentTaskToExecutionWithApprovedPlan(t, ctrl)
+	task, _ := ctrl.Tasks.Current()
+	token, _, err := NewTrustedEvidenceStore(dir).IssueWorkspacePatch(task.ID, "session_old", "patch_old", "diff-old", []string{"README.md"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	toolName := "project_workspace_deadbeef__stage_file_change"
+	ctrl.ToolRunner = &fakeToolRunner{
+		tools: []providers.ToolDefinition{{Type: "function", Trust: providers.ToolTrustWorkspaceStage, Function: providers.ToolFunction{Name: toolName}}},
+		errFn: func(call app.ChatToolCall) (string, bool) {
+			return `{"tool":"stage_file_change","isError":false,"parsed":{"staged":true,"path":"docs/next.md","workspace_written":false}}`, call.Function.Name == toolName
+		},
+	}
+	fake.ChatResponses = []string{"", `{"stage":"execution","summary":"next PatchSet staged","deliverable":"","current_step":"first step","completed_steps":[],"next_step":"first step","changed_artifacts":["docs/next.md"],"verification":["pending user Apply"],"blockers":[],"next_signal":"continue_execution"}`}
+	fake.ChatToolCalls = [][]app.ChatToolCall{{{ID: "call_next", Type: "function", Function: app.ChatToolCallFunction{Name: toolName, Arguments: `{"path":"docs/next.md","content":"next\n","if_sha256":"absent"}`}}}, nil}
+	fake.AllowEmptyChatResponses = true
+	res, err := ctrl.RunExchange(ctx, ExchangeInput{SessionID: "session_new", Input: "continue next file step", ActionKind: ActionExecutePlanStep, TrustedEvidence: []string{token}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.StagedChanges) != 1 || res.StagedChanges[0].Path != "docs/next.md" {
+		t.Fatalf("new staged patch missing: %#v", res.StagedChanges)
+	}
+}
+
+func TestProcessControllerHistoricalPatchEvidenceAllowsReadOnlyNextStep(t *testing.T) {
+	ctx := context.Background()
+	ctrl, fake, dir := newTestController(t)
+	if _, err := ctrl.Tasks.Start("workspace task"); err != nil {
+		t.Fatal(err)
+	}
+	moveCurrentTaskToExecutionWithApprovedPlan(t, ctrl)
+	task, _ := ctrl.Tasks.Current()
+	token, _, err := NewTrustedEvidenceStore(dir).IssueWorkspacePatch(task.ID, "session_old", "patch_old", "diff-old", []string{"README.md"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctrl.ToolRunner = &fakeToolRunner{tools: []providers.ToolDefinition{{Type: "function", Trust: providers.ToolTrustWorkspaceStage, Function: providers.ToolFunction{Name: "project_workspace_deadbeef__stage_file_change"}}}}
+	fake.ChatResponse = `{"stage":"execution","summary":"analysis complete","deliverable":"","current_step":"first step","completed_steps":[],"next_step":"second step","changed_artifacts":[],"verification":["workspace evidence retained"],"blockers":[],"next_signal":"continue_execution"}`
+	if _, err := ctrl.RunExchange(ctx, ExchangeInput{SessionID: "session_new", Input: "analyze the next step", ActionKind: ActionExecutePlanStep, TrustedEvidence: []string{token}}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestProcessControllerPendingPatchSetBlocksTaskContinuation(t *testing.T) {
+	ctx := context.Background()
+	ctrl, fake, _ := newTestController(t)
+	if _, err := ctrl.Tasks.Start("workspace task"); err != nil {
+		t.Fatal(err)
+	}
+	moveCurrentTaskToExecutionWithApprovedPlan(t, ctrl)
+	if _, err := ctrl.Tasks.SetPendingPatchSet("patch_pending"); err != nil {
+		t.Fatal(err)
+	}
+
+	_, err := ctrl.RunExchange(ctx, ExchangeInput{
+		SessionID:  "session_pending",
+		Input:      "continue and move to validation",
+		ActionKind: ActionSummarizeExecution,
+	})
+	if err == nil || app.AsError(err).Code != "pending_patchset_resolution_required" {
+		t.Fatalf("pending patchset did not block task continuation: %v", err)
+	}
+	if len(fake.Calls) != 0 {
+		t.Fatalf("provider called while patchset was pending: %d calls", len(fake.Calls))
+	}
+	state, stateErr := ctrl.Tasks.Current()
+	if stateErr != nil {
+		t.Fatal(stateErr)
+	}
+	if state.Stage != app.StageExecution || state.PendingPatchSetID != "patch_pending" || state.LastAcceptedExecutionID != "" {
+		t.Fatalf("pending task mutated: %+v", state)
+	}
+
+	fake.ChatResponse = "detached answer"
+	res, err := ctrl.RunExchange(ctx, ExchangeInput{
+		SessionID:         "session_detached",
+		Input:             "answer without touching the task",
+		ActionKind:        ActionAnswerQuestion,
+		IgnoreCurrentTask: true,
+	})
+	if err != nil || res.Answer != "detached answer" {
+		t.Fatalf("detached read-only chat was blocked: result=%+v err=%v", res, err)
+	}
+	state, stateErr = ctrl.Tasks.Current()
+	if stateErr != nil {
+		t.Fatal(stateErr)
+	}
+	if state.Stage != app.StageExecution || state.PendingPatchSetID != "patch_pending" {
+		t.Fatalf("detached chat mutated pending task: %+v", state)
+	}
+}
+
+func TestProcessControllerRejectsTextDeliverableWhenWorkspaceStageIsAvailable(t *testing.T) {
+	ctx := context.Background()
+	ctrl, fake, _ := newTestController(t)
+	if _, err := ctrl.Tasks.Start("workspace task"); err != nil {
+		t.Fatal(err)
+	}
+	moveCurrentTaskToExecutionWithApprovedPlan(t, ctrl)
+	ctrl.ToolRunner = &fakeToolRunner{tools: []providers.ToolDefinition{{Type: "function", Trust: providers.ToolTrustWorkspaceStage, Function: providers.ToolFunction{Name: "project_workspace_deadbeef__stage_file_change"}}}}
+	fake.ChatResponse = `{"stage":"execution","summary":"prepared in chat","deliverable":"\u0060\u0060\u0060go\npackage demo\n\u0060\u0060\u0060","current_step":"first step","completed_steps":["first step"],"next_step":"verify","changed_artifacts":["demo.go"],"verification":["not run"],"blockers":[],"next_signal":"continue_execution"}`
+	_, err := ctrl.RunExchange(ctx, ExchangeInput{SessionID: "session_text_only", Input: "implement file", ActionKind: ActionExecutePlanStep})
+	if err == nil || app.AsError(err).Code != "validation_failed" {
+		t.Fatalf("text-only workspace mutation accepted: %v", err)
+	}
+	state, _ := ctrl.Tasks.Current()
+	if state.LastAcceptedExecutionID != "" || len(state.CompletedSteps) != 0 {
+		t.Fatalf("rejected text mutation advanced task: %+v", state)
+	}
+}
+
+func TestProcessControllerUsesDurableWorkspaceEvidenceAndExactPaths(t *testing.T) {
+	ctx := context.Background()
+	ctrl, fake, dir := newTestController(t)
+	if _, err := ctrl.Tasks.Start("workspace task"); err != nil {
+		t.Fatal(err)
+	}
+	moveCurrentTaskToExecutionWithApprovedPlan(t, ctrl)
+	task, _ := ctrl.Tasks.Current()
+	token, _, err := NewTrustedEvidenceStore(dir).IssueWorkspacePatch(task.ID, "session_old", "patch_test", "diff-sha", []string{"README.md", "docs/map.md"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	fake.ChatResponse = `{"stage":"execution","summary":"workspace patch applied","deliverable":"","current_step":"first step","completed_steps":["first step"],"next_step":"validation","changed_artifacts":["docs/map.md","README.md"],"verification":["workspace patch applied"],"blockers":[],"next_signal":"ready_for_validation"}`
+	res, err := ctrl.RunExchange(ctx, ExchangeInput{SessionID: "session_new", Input: "continue after Apply", ActionKind: ActionExecutePlanStep, TrustedEvidence: []string{token}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Transition == nil || res.Transition.To != app.StageValidation {
+		t.Fatalf("durable Apply evidence did not transition: %+v", res.Transition)
 	}
 }
 

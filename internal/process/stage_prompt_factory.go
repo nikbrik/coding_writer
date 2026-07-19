@@ -96,7 +96,9 @@ func (f *StagePromptFactory) ToolPolicyPrompt(stage app.TaskStage, action Action
 	}
 	var b strings.Builder
 	b.WriteString("Tool and side-effect policy (P0):\n")
-	b.WriteString("- No file-editing tools.\n")
+	b.WriteString("- Use only tools actually attached to this turn.\n")
+	b.WriteString("- read_file/search_project/git_diff are read-only. stage_file_change only prepares a PatchSet; it never writes files.\n")
+	b.WriteString("- Workspace files change only after the user explicitly chooses Apply in the TUI.\n")
 	b.WriteString("- No shell execution by the LLM.\n")
 	b.WriteString("- You may request only application-attached, allowlisted MCP tools when the provider exposes tool schemas.\n")
 	b.WriteString("- Do not request tools that are not present in the current provider tool list.\n")
@@ -128,8 +130,10 @@ Do not create standalone setup-only steps. Combine directory/package scaffolding
 		return `Your job is to execute the approved plan within the current task constraints.
 Do not redefine acceptance criteria unless you return a planning_required signal.
 Do not claim tool results unless provided by the application.
-Because P0 has no file-editing tools, implementation execution responses must include a concrete deliverable for the current step in chat. For implementation code tasks, deliverable must contain a fenced code block or unified diff the user can apply. Use this deliverable shape for file artifacts: heading line "### path/to/file.go", then a Go fenced code block containing the file content. If multiple files are needed, include multiple heading + fenced block pairs in the same deliverable string. If the current plan item is setup-only, combine it with the next implementation or test artifact from the approved plan and return that concrete artifact now. If the current plan item says to create a directory or file, do not output shell commands; output the file contents or unified diff for the code/test artifact instead. For read-only verification tasks, do not invent a code diff; use a blocker when trusted tool evidence is required. Do not return only progress metadata.
-If trusted tool/file evidence is not provided by the application, do not use next_signal=ready_for_validation; keep next_signal=continue_execution until the approved plan is exhausted or a real blocker exists.
+For project file work, autonomously use the attached project tools. Search and read the relevant files before proposing changes. Create or update files only by calling stage_file_change with the complete new UTF-8 content and the exact SHA-256 returned by read_file, or if_sha256="absent" for a new file. A successful stage_file_change prepares a PatchSet but does not write the workspace.
+After one or more successful stage_file_change calls, stop for explicit TUI Apply/Reject. Return the exact staged paths in changed_artifacts, keep completed_steps empty, set verification=["pending user Apply"], next_signal=continue_execution, and do not claim that files were already applied. Do not substitute fenced code or a chat-only diff for stage_file_change when the tool is available.
+For a read-only step, use read/search/diff tools and return no changed_artifacts. If required tools are unavailable, return a concrete blocker instead of inventing file contents or results.
+If applied file evidence is not provided by the application, do not use next_signal=ready_for_validation.
 If implementation is complete, propose validation readiness instead of marking the task done.`
 	case app.StageValidation:
 		return `Your job is to review the completed execution output against acceptance criteria, task constraints and available evidence.

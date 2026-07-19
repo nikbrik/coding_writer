@@ -287,6 +287,16 @@ func (r *combinedToolRunner) Run(ctx context.Context, call app.ChatToolCall) (ap
 }
 
 func selectedToolRunner(rt *runtime, selected []string) process.ToolRunner {
+	if rt == nil {
+		return nil
+	}
+	return selectedToolRunnerWithServers(rt, selected, rt.Config.MCPServers)
+}
+
+func selectedToolRunnerWithServers(rt *runtime, selected []string, servers []app.MCPServerConfig) process.ToolRunner {
+	if rt == nil {
+		return nil
+	}
 	selectedSet := map[string]bool{}
 	mcpTools := []string{}
 	for _, name := range selected {
@@ -301,7 +311,7 @@ func selectedToolRunner(rt *runtime, selected []string) process.ToolRunner {
 		runners = append(runners, newProviderInfoToolRunner(rt.Config, rt.ensureProvider()))
 	}
 	if len(mcpTools) > 0 {
-		runners = append(runners, newAppMCPToolRunner(rt.Config.MCPServers, mcpTools))
+		runners = append(runners, newAppMCPToolRunner(servers, mcpTools))
 	}
 	return newCombinedToolRunner(runners...)
 }

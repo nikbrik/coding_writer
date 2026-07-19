@@ -38,6 +38,15 @@ type Backend interface {
 	Evidence(ctx context.Context, taskID, sessionID string, refs []string) ([]EvidenceView, error)
 }
 
+type PatchSetBackend interface {
+	ApplyPatchSet(ctx context.Context, sessionID, patchSetID, expectedDiff string) (ChatResponse, error)
+	RejectPatchSet(ctx context.Context, sessionID, patchSetID string) (ChatResponse, error)
+}
+
+type PatchSetLoader interface {
+	PendingPatchSet(ctx context.Context, patchSetID string) (*PatchSetView, error)
+}
+
 type BuildInfo struct {
 	Version   string
 	Commit    string
@@ -80,10 +89,20 @@ type ChatResponse struct {
 	Proposal         *app.MemoryProposal
 	Transition       *process.TransitionResult
 	AppliedArtifacts []string
+	PatchSet         *PatchSetView
 	Warnings         []string
 	Task             *app.TaskState
 	AuditEvents      []process.ProcessAuditEvent
 	RenderedPromptID string
+}
+
+type PatchSetView struct {
+	ID          string
+	DiffSHA256  string
+	UnifiedDiff string
+	Files       []string
+	Status      string
+	Reason      string
 }
 
 type TranscriptEntry struct {

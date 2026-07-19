@@ -8,9 +8,11 @@ import (
 
 	"github.com/nikbrik/coding_writer/internal/app"
 	"github.com/nikbrik/coding_writer/internal/memory"
+	"github.com/nikbrik/coding_writer/internal/patchset"
 	"github.com/nikbrik/coding_writer/internal/process"
 	"github.com/nikbrik/coding_writer/internal/providers"
 	"github.com/nikbrik/coding_writer/internal/tui"
+	"github.com/nikbrik/coding_writer/internal/workspace"
 )
 
 type ChatBackend struct {
@@ -40,15 +42,89 @@ func (b *ChatBackend) StorageDir() string {
 }
 
 func (b *ChatBackend) CurrentTask() (app.TaskState, bool, error) {
-	task, err := b.rt.Tasks.Current()
-	if err != nil {
-		appErr := app.AsError(err)
-		if appErr.Category == app.CategoryValidation && appErr.Code == "missing_current_task" {
-			return app.TaskState{}, false, nil
+	var task app.TaskState
+	var ok bool
+	err := withChatTurnLock(b.rt, "lifecycle", false, func() error {
+		var currentErr error
+		task, currentErr = b.rt.Tasks.Current()
+		if currentErr != nil {
+			appErr := app.AsError(currentErr)
+			if appErr.Category == app.CategoryValidation && appErr.Code == "missing_current_task" {
+				return nil
+			}
+			return currentErr
 		}
-		return app.TaskState{}, false, err
+		ok = true
+		task, currentErr = b.reconcileTerminalPatchSet(context.Background(), task)
+		return currentErr
+	})
+	return task, ok, err
+}
+
+func (b *ChatBackend) reconcileTerminalPatchSet(ctx context.Context, task app.TaskState) (app.TaskState, error) {
+	if task.PendingPatchSetID == "" {
+		return task, nil
 	}
-	return task, true, nil
+	p, err := (patchset.Store{StorageDir: b.rt.StorageDir}).Load(task.PendingPatchSetID)
+	if err != nil || p.Status == patchset.Pending {
+		return task, err
+	}
+	if p.TaskID != task.ID {
+		return task, app.NewError(app.CategoryValidation, "patchset_task_mismatch", "terminal workspace patch belongs to another task", nil)
+	}
+	ws, err := workspace.Open(ctx, currentWorkspaceRoot())
+	if err != nil {
+		return task, err
+	}
+	if ws.Root != p.WorkspaceRoot {
+		return task, app.NewError(app.CategoryValidation, "patchset_workspace_mismatch", "terminal workspace patch belongs to another workspace", nil)
+	}
+	if task.Status != app.TaskStatusActive {
+		return task, app.NewError(app.CategoryValidation, "task_paused", "resume task before resolving terminal workspace patch", nil)
+	}
+	switch p.Status {
+	case patchset.Applied:
+		applied, applyErr := (patchset.Store{StorageDir: b.rt.StorageDir}).Apply(ctx, p.ID, p.DiffSHA256)
+		if applyErr != nil {
+			return task, applyErr
+		}
+		paths := patchSetPaths(applied)
+		sessionID := firstNonEmpty(task.LastSessionID, p.SessionID)
+		token, _, evidenceErr := process.NewTrustedEvidenceStore(b.rt.StorageDir).IssueWorkspacePatch(task.ID, sessionID, p.ID, p.DiffSHA256, paths)
+		if evidenceErr != nil {
+			return task, evidenceErr
+		}
+		return b.rt.Tasks.AcceptPendingPatchSet(p.ID, "workspace patch recovered after apply: "+p.ID, []string{token})
+	case patchset.Rejected, patchset.Conflicted, patchset.Failed:
+		summary := "workspace patch " + string(p.Status) + " after restart: " + p.ID
+		if strings.TrimSpace(p.Reason) != "" {
+			summary += " (" + p.Reason + ")"
+		}
+		return b.rt.Tasks.ClearPendingPatchSetWithReason(p.ID, summary)
+	default:
+		return task, app.NewError(app.CategoryStorage, "invalid_patchset_status", "cannot reconcile workspace patch status", nil)
+	}
+}
+
+func patchSetPaths(p patchset.PatchSet) []string {
+	paths := make([]string, 0, len(p.Files))
+	for _, file := range p.Files {
+		paths = append(paths, file.Path)
+	}
+	return paths
+}
+
+func validatePatchDecisionState(state app.TaskState, pending patchset.PatchSet, patchSetID string) error {
+	if state.Status != app.TaskStatusActive {
+		return app.NewError(app.CategoryValidation, "task_paused", "resume task before deciding workspace patch", nil)
+	}
+	if state.Stage != app.StageExecution || state.ExpectedAction != app.ExpectedUserConfirmation {
+		return app.NewError(app.CategoryValidation, "patchset_confirmation_not_expected", "workspace patch decision is not expected in current task state", nil)
+	}
+	if state.ID != pending.TaskID || state.PendingPatchSetID != patchSetID {
+		return app.NewError(app.CategoryValidation, "patchset_not_pending", "patchset is not pending for current task", nil)
+	}
+	return nil
 }
 
 func (b *ChatBackend) Transcript(ctx context.Context, sessionID string) ([]tui.TranscriptEntry, error) {
@@ -202,6 +278,7 @@ func (b *ChatBackend) Exchange(ctx context.Context, req tui.ChatRequest) (tui.Ch
 		Proposal:         result.Proposal,
 		Transition:       result.Transition,
 		AppliedArtifacts: result.AppliedArtifacts,
+		PatchSet:         result.PatchSet,
 		Warnings:         result.Warnings,
 		Task:             result.Task,
 		AuditEvents:      result.AuditEvents,
@@ -364,12 +441,140 @@ func (b *ChatBackend) RejectPlanning(ctx context.Context, sessionID string) (tui
 	return b.Exchange(ctx, tui.ChatRequest{SessionID: sessionID, Input: "План отклонён. Предложи исправленный план.", RequireMemoryProposal: true})
 }
 
+func (b *ChatBackend) ApplyPatchSet(ctx context.Context, sessionID, patchSetID, expectedDiff string) (tui.ChatResponse, error) {
+	store := patchset.Store{StorageDir: b.rt.StorageDir}
+	var pending patchset.PatchSet
+	var resp tui.ChatResponse
+	err := withChatTurnLock(b.rt, sessionID, false, func() error {
+		var loadErr error
+		pending, loadErr = store.Load(patchSetID)
+		if loadErr != nil {
+			return loadErr
+		}
+		state, currentErr := b.rt.Tasks.Current()
+		if currentErr != nil {
+			return currentErr
+		}
+		if stateErr := validatePatchDecisionState(state, pending, patchSetID); stateErr != nil {
+			return stateErr
+		}
+		ws, openErr := workspace.Open(ctx, currentWorkspaceRoot())
+		if openErr != nil {
+			return openErr
+		}
+		if ws.Root != pending.WorkspaceRoot {
+			return app.NewError(app.CategoryValidation, "patchset_workspace_mismatch", "patchset belongs to another workspace", nil)
+		}
+		if expectedDiff != pending.DiffSHA256 {
+			return app.NewError(app.CategoryValidation, "patchset_diff_changed", "patchset diff changed after review", nil)
+		}
+		paths := patchSetPaths(pending)
+		applied, applyErr := store.Apply(ctx, patchSetID, expectedDiff)
+		resp = tui.ChatResponse{OK: applyErr == nil, PatchSet: patchSetView(applied)}
+		if applyErr != nil {
+			if applied.Status == patchset.Conflicted || applied.Status == patchset.Failed {
+				cleared, clearErr := b.rt.Tasks.ClearPendingPatchSetWithReason(patchSetID, "workspace patch "+string(applied.Status)+": "+applied.Reason)
+				if clearErr != nil {
+					return clearErr
+				}
+				resp.Task = &cleared
+				resp.Warnings = append(resp.Warnings, "workspace patch "+string(applied.Status)+": "+applied.Reason)
+				_ = process.NewAuditStore(b.rt.StorageDir).Save(process.ProcessAuditEvent{TaskID: state.ID, SessionID: sessionID, Stage: state.Stage, ActionKind: process.ActionExecutePlanStep, Decision: "workspace_patch_" + string(applied.Status), Reason: "patchset_id=" + patchSetID})
+				return nil
+			}
+			return applyErr
+		}
+		token, _, evidenceErr := process.NewTrustedEvidenceStore(b.rt.StorageDir).IssueWorkspacePatch(state.ID, sessionID, patchSetID, pending.DiffSHA256, paths)
+		if evidenceErr != nil {
+			return evidenceErr
+		}
+		accepted, acceptErr := b.rt.Tasks.AcceptPendingPatchSet(patchSetID, "workspace patch applied: "+patchSetID, []string{token})
+		if acceptErr != nil {
+			return acceptErr
+		}
+		resp.OK, resp.Task, resp.AppliedArtifacts = true, &accepted, append([]string(nil), paths...)
+		resp.Warnings = append(resp.Warnings, "workspace patch evidence: "+token)
+		_ = process.NewAuditStore(b.rt.StorageDir).Save(process.ProcessAuditEvent{TaskID: state.ID, SessionID: sessionID, Stage: state.Stage, ActionKind: process.ActionExecutePlanStep, Decision: "workspace_patch_applied", Reason: "patchset_id=" + patchSetID, EvidenceRefs: []string{token}})
+		return nil
+	})
+	return resp, err
+}
+
+func (b *ChatBackend) RejectPatchSet(ctx context.Context, sessionID, patchSetID string) (tui.ChatResponse, error) {
+	store := patchset.Store{StorageDir: b.rt.StorageDir}
+	var pending patchset.PatchSet
+	var resp tui.ChatResponse
+	err := withChatTurnLock(b.rt, sessionID, false, func() error {
+		var loadErr error
+		pending, loadErr = store.Load(patchSetID)
+		if loadErr != nil {
+			return loadErr
+		}
+		state, currentErr := b.rt.Tasks.Current()
+		if currentErr != nil {
+			return currentErr
+		}
+		if stateErr := validatePatchDecisionState(state, pending, patchSetID); stateErr != nil {
+			return stateErr
+		}
+		rejected, rejectErr := store.Reject(patchSetID)
+		resp = tui.ChatResponse{OK: rejectErr == nil, PatchSet: patchSetView(rejected)}
+		if rejectErr != nil {
+			return rejectErr
+		}
+		cleared, clearErr := b.rt.Tasks.ClearPendingPatchSetWithReason(patchSetID, "workspace patch rejected: "+patchSetID)
+		if clearErr != nil {
+			return clearErr
+		}
+		resp.Task = &cleared
+		_ = process.NewAuditStore(b.rt.StorageDir).Save(process.ProcessAuditEvent{TaskID: state.ID, SessionID: sessionID, Stage: state.Stage, ActionKind: process.ActionExecutePlanStep, Decision: "workspace_patch_rejected", Reason: "patchset_id=" + patchSetID})
+		return nil
+	})
+	return resp, err
+}
+
+func (b *ChatBackend) PendingPatchSet(ctx context.Context, patchSetID string) (*tui.PatchSetView, error) {
+	var view *tui.PatchSetView
+	err := withChatTurnLock(b.rt, "lifecycle", false, func() error {
+		state, currentErr := b.rt.Tasks.Current()
+		if currentErr != nil {
+			return currentErr
+		}
+		if state.PendingPatchSetID != patchSetID {
+			return app.NewError(app.CategoryValidation, "patchset_not_pending", "patchset is not pending for current task", nil)
+		}
+		p, loadErr := (patchset.Store{StorageDir: b.rt.StorageDir}).Load(patchSetID)
+		if loadErr != nil {
+			return loadErr
+		}
+		view = patchSetView(p)
+		return nil
+	})
+	return view, err
+}
+
 func (b *ChatBackend) PauseTask() (app.TaskState, error) {
-	return b.rt.Tasks.Pause()
+	var task app.TaskState
+	err := withChatTurnLock(b.rt, "lifecycle", false, func() error {
+		var pauseErr error
+		task, pauseErr = b.rt.Tasks.Pause()
+		return pauseErr
+	})
+	return task, err
 }
 
 func (b *ChatBackend) ResumeTask() (app.TaskState, error) {
-	return b.rt.Tasks.Resume()
+	var task app.TaskState
+	err := withChatTurnLock(b.rt, "lifecycle", false, func() error {
+		var resumeErr error
+		task, resumeErr = b.rt.Tasks.Resume()
+		if resumeErr != nil {
+			return resumeErr
+		}
+		task, resumeErr = b.reconcileTerminalPatchSet(context.Background(), task)
+		return resumeErr
+	})
+	return task, err
 }
 
 func (b *ChatBackend) Evidence(ctx context.Context, taskID, sessionID string, refs []string) ([]tui.EvidenceView, error) {

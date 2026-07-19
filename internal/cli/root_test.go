@@ -1160,6 +1160,76 @@ func TestAppMCPToolRunnerBlocksWriteOutsideAllowedPrefix(t *testing.T) {
 	}
 }
 
+func TestProviderToolPermissionUsesTypedNormalizedConfig(t *testing.T) {
+	tests := []struct {
+		name string
+		tool app.MCPToolConfig
+		want providers.ToolPermission
+	}{
+		{name: "read", tool: app.MCPToolConfig{Permission: "read"}, want: providers.ToolPermissionRead},
+		{name: "legacy read only", tool: app.MCPToolConfig{ReadOnly: true}, want: providers.ToolPermissionRead},
+		{name: "browser", tool: app.MCPToolConfig{Permission: "browser"}, want: providers.ToolPermissionBrowser},
+		{name: "write", tool: app.MCPToolConfig{Permission: "write"}, want: providers.ToolPermissionWrite},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := providerToolPermission(tt.tool); got != tt.want {
+				t.Fatalf("provider permission = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestWorkspaceStageTrustRequiresInternalRuntimeServer(t *testing.T) {
+	trusted, err := projectWorkspaceMCP()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !trusted.TrustedProjectWorkspace {
+		t.Fatal("ephemeral project workspace server missing runtime trust marker")
+	}
+	var trustedStage app.MCPToolConfig
+	for _, tool := range trusted.Tools {
+		if tool.Name == "stage_file_change" {
+			trustedStage = tool
+			break
+		}
+	}
+	if !trustedStage.TrustedWorkspaceStage {
+		t.Fatal("internal staging tool missing runtime trust marker")
+	}
+	if got := providerToolTrust(trusted, trustedStage); got != providers.ToolTrustWorkspaceStage {
+		t.Fatalf("trusted workspace stage provenance = %q", got)
+	}
+	if got := providerToolTrust(app.MCPServerConfig{Name: trusted.Name}, trustedStage); got != providers.ToolTrustUnknown {
+		t.Fatalf("user-configured lookalike gained trust: %q", got)
+	}
+	if got := providerToolTrust(trusted, app.MCPToolConfig{Name: "stage_file_change"}); got != providers.ToolTrustUnknown {
+		t.Fatalf("unmarked stage tool gained trust: %q", got)
+	}
+	if got := providerToolTrust(trusted, app.MCPToolConfig{Name: "read_file"}); got != providers.ToolTrustUnknown {
+		t.Fatalf("non-stage internal tool gained stage trust: %q", got)
+	}
+
+	data, err := json.Marshal(trusted)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(data), "TrustedProjectWorkspace") || strings.Contains(string(data), "trusted_project_workspace") || strings.Contains(string(data), "TrustedWorkspaceStage") || strings.Contains(string(data), "trusted_workspace_stage") {
+		t.Fatalf("runtime trust marker serialized to user config: %s", data)
+	}
+	var injected app.MCPServerConfig
+	if err := json.Unmarshal([]byte(`{"name":"project-workspace-cafebabe","TrustedProjectWorkspace":true,"trusted_project_workspace":true,"tools":[{"name":"stage_file_change","TrustedWorkspaceStage":true,"trusted_workspace_stage":true}]}`), &injected); err != nil {
+		t.Fatal(err)
+	}
+	if injected.TrustedProjectWorkspace {
+		t.Fatal("user JSON set runtime trust marker")
+	}
+	if len(injected.Tools) != 1 || injected.Tools[0].TrustedWorkspaceStage {
+		t.Fatal("user JSON set staging tool trust marker")
+	}
+}
+
 func TestMCPRemoveCommandRemovesConfiguredServer(t *testing.T) {
 	storageDir := t.TempDir()
 	addOpts := &globalOptions{StorageDir: storageDir, Model: "fake/model"}
@@ -2104,152 +2174,49 @@ func TestAutoVerificationSkipsReadyValidationEvidence(t *testing.T) {
 	}
 }
 
-func TestExtractDeliverableFileBlocksUsesSingleTaskDirectory(t *testing.T) {
-	task := app.TaskState{
-		ID:        "task_1",
-		Objective: "Implement ContainsDuplicate in manual_scratch/day15_contains_duplicate.",
-		Plan:      []string{"Provide contains_duplicate.go", "Provide contains_duplicate_test.go"},
-	}
-	deliverable := "### contains_duplicate.go\n```go\npackage day15_contains_duplicate\n```\n\n### contains_duplicate_test.go\n```go\npackage day15_contains_duplicate\n```\n"
+func TestPostApprovalVerificationSkipsPendingWorkspacePatch(t *testing.T) {
+	transition := &process.TransitionResult{Moved: true, From: app.StagePlanning, To: app.StageExecution}
 
-	blocks := extractDeliverableFileBlocks(deliverable, task)
-	if len(blocks) != 2 {
-		t.Fatalf("want 2 blocks, got %#v", blocks)
-	}
-	if blocks[0].Path != "manual_scratch/day15_contains_duplicate/contains_duplicate.go" {
-		t.Fatalf("unexpected first path: %#v", blocks[0])
-	}
-	if blocks[1].Path != "manual_scratch/day15_contains_duplicate/contains_duplicate_test.go" {
-		t.Fatalf("unexpected second path: %#v", blocks[1])
-	}
-}
+	t.Run("staged result", func(t *testing.T) {
+		result, command, err := runPostApprovalTrustedVerification(
+			context.Background(),
+			&runtime{},
+			&process.ProcessController{},
+			"session_staged",
+			false,
+			&process.ExchangeResult{Transition: transition, StagedChanges: []process.StagedFileChange{{Path: "README.md"}}},
+		)
+		if err != nil || result != nil || command != "" {
+			t.Fatalf("staged patch triggered post-approval verification: result=%+v command=%q err=%v", result, command, err)
+		}
+	})
 
-func TestSafeWorkspacePathRejectsTraversal(t *testing.T) {
-	cwd := t.TempDir()
-	if _, err := safeWorkspacePath(cwd, "../outside.go"); err == nil || app.AsError(err).Code != "unsafe_artifact_path" {
-		t.Fatalf("want unsafe_artifact_path, got %v", err)
-	}
-}
-
-func TestMaterializeExecutionDeliverableWritesFiles(t *testing.T) {
-	cwd := t.TempDir()
-	oldwd, err := os.Getwd()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Chdir(cwd); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = os.Chdir(oldwd) })
-
-	task := app.TaskState{
-		ID:        "task_1",
-		Objective: "Implement ContainsDuplicate in manual_scratch/day15_contains_duplicate.",
-	}
-	answer := `{"stage":"execution","summary":"prepared","deliverable":"### contains_duplicate.go\n` + "```go" + `\npackage day15_contains_duplicate\n` + "```" + `","current_step":"implement","completed_steps":[],"next_step":"tests","changed_artifacts":[],"verification":["not run"],"blockers":[],"next_signal":"continue_execution"}`
-	written, err := materializeExecutionDeliverable(&process.ExchangeResult{Answer: answer}, task)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(written) != 1 || written[0] != "manual_scratch/day15_contains_duplicate/contains_duplicate.go" {
-		t.Fatalf("unexpected written paths: %#v", written)
-	}
-	data, err := os.ReadFile(filepath.Join(cwd, written[0]))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if string(data) != "package day15_contains_duplicate\n" {
-		t.Fatalf("unexpected file content: %q", string(data))
-	}
-}
-
-func TestMaterializeExecutionDeliverableHandlesCombinedExecutionAnswers(t *testing.T) {
-	cwd := t.TempDir()
-	oldwd, err := os.Getwd()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Chdir(cwd); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = os.Chdir(oldwd) })
-
-	task := app.TaskState{ID: "task_1", Objective: "Implement in manual_scratch/day15_contains_duplicate."}
-	first := `{"stage":"execution","summary":"one","deliverable":"### contains_duplicate.go\n` + "```go" + `\npackage containsduplicate\n` + "```" + `","current_step":"one","completed_steps":[],"next_step":"two","changed_artifacts":[],"verification":["not run"],"blockers":[],"next_signal":"continue_execution"}`
-	second := `{"stage":"execution","summary":"two","deliverable":"### contains_duplicate_test.go\n` + "```go" + `\npackage containsduplicate\n` + "```" + `","current_step":"two","completed_steps":[],"next_step":"verify","changed_artifacts":[],"verification":["not run"],"blockers":["Need tests"],"next_signal":"continue_execution"}`
-
-	written, err := materializeExecutionDeliverable(&process.ExchangeResult{Answer: first + "\n\n" + second}, task)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(written) != 2 {
-		t.Fatalf("want 2 materialized files, got %#v", written)
-	}
-}
-
-func TestMaterializeExecutionDeliverableNormalizesGoPackageInDirectory(t *testing.T) {
-	cwd := t.TempDir()
-	oldwd, err := os.Getwd()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Chdir(cwd); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = os.Chdir(oldwd) })
-
-	task := app.TaskState{ID: "task_1", Objective: "Implement in manual_scratch/day15_contains_duplicate."}
-	first := `{"stage":"execution","summary":"one","deliverable":"### manual_scratch/day15_contains_duplicate/contains_duplicate.go\n` + "```go" + `\npackage containsduplicate\n\nfunc ContainsDuplicate(nums []int) bool { return false }\n` + "```" + `","current_step":"one","completed_steps":[],"next_step":"two","changed_artifacts":[],"verification":["not run"],"blockers":[],"next_signal":"continue_execution"}`
-	second := `{"stage":"execution","summary":"two","deliverable":"### manual_scratch/day15_contains_duplicate/contains_duplicate_test.go\n` + "```go" + `\npackage day15_contains_duplicate\n\nfunc TestPackageNamePlaceholder() {}\n` + "```" + `","current_step":"two","completed_steps":[],"next_step":"verify","changed_artifacts":[],"verification":["not run"],"blockers":[],"next_signal":"continue_execution"}`
-
-	if _, err := materializeExecutionDeliverable(&process.ExchangeResult{Answer: first + "\n\n" + second}, task); err != nil {
-		t.Fatal(err)
-	}
-	data, err := os.ReadFile(filepath.Join(cwd, "manual_scratch/day15_contains_duplicate/contains_duplicate_test.go"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(string(data), "package containsduplicate") {
-		t.Fatalf("package was not normalized:\n%s", string(data))
-	}
-}
-
-func TestMaterializeExecutionDeliverableDoesNotNormalizeNonGoFiles(t *testing.T) {
-	cwd := t.TempDir()
-	oldwd, err := os.Getwd()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Chdir(cwd); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = os.Chdir(oldwd) })
-
-	dir := filepath.Join(cwd, "manual_scratch/day15_contains_duplicate")
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(dir, "contains_duplicate.go"), []byte("package day15_contains_duplicate\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-
-	task := app.TaskState{ID: "task_1", Objective: "Implement in manual_scratch/day15_contains_duplicate."}
-	answer := `{"stage":"execution","summary":"docs","deliverable":"### manual_scratch/day15_contains_duplicate/README.txt\n` + "```text" + `\npackage containsduplicate\n` + "```" + `","current_step":"docs","completed_steps":[],"next_step":"verify","changed_artifacts":[],"verification":["not run"],"blockers":[],"next_signal":"continue_execution"}`
-
-	written, err := materializeExecutionDeliverable(&process.ExchangeResult{Answer: answer}, task)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(written) != 1 || written[0] != "manual_scratch/day15_contains_duplicate/README.txt" {
-		t.Fatalf("unexpected written paths: %#v", written)
-	}
-	data, err := os.ReadFile(filepath.Join(cwd, written[0]))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if string(data) != "package containsduplicate\n" {
-		t.Fatalf("non-Go artifact was normalized: %q", string(data))
-	}
+	t.Run("persisted pending patchset", func(t *testing.T) {
+		rt, err := newRuntime(context.Background(), &globalOptions{StorageDir: t.TempDir(), Model: "fake/model"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := rt.Tasks.Start("workspace task"); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := rt.Tasks.Move(app.StageExecution); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := rt.Tasks.SetPendingPatchSet("patch_pending"); err != nil {
+			t.Fatal(err)
+		}
+		result, command, err := runPostApprovalTrustedVerification(
+			context.Background(),
+			rt,
+			rt.ensureProcessController(),
+			"session_pending",
+			false,
+			&process.ExchangeResult{Transition: transition},
+		)
+		if err != nil || result != nil || command != "" {
+			t.Fatalf("pending patchset triggered post-approval verification: result=%+v command=%q err=%v", result, command, err)
+		}
+	})
 }
 
 func TestStartAPIProgressWritesHumanReadableStatus(t *testing.T) {
@@ -3887,5 +3854,20 @@ func TestProjectHelpRequiresIndexedRAG(t *testing.T) {
 	_, err = runChatExchange(context.Background(), rt, "session_help", "/help Как устроен проект?", false, false, "")
 	if app.AsError(err).Code != "project_help_rag_unavailable" {
 		t.Fatalf("expected project help RAG error, got %v", err)
+	}
+}
+
+func TestTaskWorkspaceEvidenceRefsExposeHistoryOnlyDuringValidation(t *testing.T) {
+	task := app.TaskState{
+		Stage:                app.StageExecution,
+		ValidationEvidence:   []string{"latest"},
+		AppliedPatchEvidence: []string{"first", "latest"},
+	}
+	if got := taskWorkspaceEvidenceRefs(task); len(got) != 1 || got[0] != "latest" {
+		t.Fatalf("execution must use only latest exact patch evidence: %#v", got)
+	}
+	task.Stage = app.StageValidation
+	if got := taskWorkspaceEvidenceRefs(task); len(got) != 2 || got[0] != "first" || got[1] != "latest" {
+		t.Fatalf("validation lost applied patch history: %#v", got)
 	}
 }

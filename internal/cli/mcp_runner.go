@@ -98,7 +98,9 @@ func (r *appMCPToolRunner) Tools(ctx context.Context) ([]providers.ToolDefinitio
 			bindings[name] = mcpToolBinding{Server: server, Config: cfg, Tool: tool}
 			description := mcpToolDescription(tool, cfg, server.Name)
 			defs = append(defs, providers.ToolDefinition{
-				Type: "function",
+				Type:       "function",
+				Permission: providerToolPermission(cfg),
+				Trust:      providerToolTrust(server, cfg),
 				Function: providers.ToolFunction{
 					Name:        name,
 					Description: description,
@@ -114,6 +116,26 @@ func (r *appMCPToolRunner) Tools(ctx context.Context) ([]providers.ToolDefinitio
 		return nil, errors.Join(errs...)
 	}
 	return defs, nil
+}
+
+func providerToolPermission(tool app.MCPToolConfig) providers.ToolPermission {
+	switch normalizedMCPToolPermission(tool) {
+	case mcpToolPermissionRead:
+		return providers.ToolPermissionRead
+	case mcpToolPermissionBrowser:
+		return providers.ToolPermissionBrowser
+	case mcpToolPermissionWrite:
+		return providers.ToolPermissionWrite
+	default:
+		return providers.ToolPermissionUnknown
+	}
+}
+
+func providerToolTrust(server app.MCPServerConfig, tool app.MCPToolConfig) providers.ToolTrust {
+	if server.TrustedProjectWorkspace && tool.TrustedWorkspaceStage && strings.TrimSpace(tool.Name) == "stage_file_change" {
+		return providers.ToolTrustWorkspaceStage
+	}
+	return providers.ToolTrustUnknown
 }
 
 func routerToolCapabilities(servers []app.MCPServerConfig, onlyServers ...string) []process.TurnToolCapability {

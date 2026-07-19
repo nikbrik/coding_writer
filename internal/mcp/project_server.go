@@ -6,10 +6,13 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"time"
+
+	"github.com/nikbrik/coding_writer/internal/workspace"
 )
 
 const (
@@ -100,12 +103,18 @@ func projectTools() []map[string]any {
 		{"name": "git_branch", "description": "Return current Git branch and HEAD for this project.", "inputSchema": map[string]any{"type": "object", "additionalProperties": false}},
 		{"name": "git_list_files", "description": "List tracked and untracked non-ignored project files. Optional repo-relative path narrows the list.", "inputSchema": map[string]any{"type": "object", "properties": map[string]any{"path": map[string]any{"type": "string"}}, "additionalProperties": false}},
 		{"name": "git_diff", "description": "Return Git diff for tracked files. scope is all, staged, or unstaged; path is optional and repo-relative.", "inputSchema": map[string]any{"type": "object", "properties": map[string]any{"scope": map[string]any{"type": "string", "enum": []string{"all", "staged", "unstaged"}}, "path": map[string]any{"type": "string"}}, "additionalProperties": false}},
+		{"name": "read_file", "description": "Read a bounded UTF-8 project file. Returns its full-file SHA-256 for a later staged change.", "inputSchema": map[string]any{"type": "object", "required": []string{"path"}, "properties": map[string]any{"path": map[string]any{"type": "string"}, "start_line": map[string]any{"type": "integer", "minimum": 1, "maximum": 1 << 30}, "max_lines": map[string]any{"type": "integer", "minimum": 1, "maximum": 2000}}, "additionalProperties": false}},
+		{"name": "search_project", "description": "Find literal text across tracked and untracked non-ignored UTF-8 project files. mode is text or symbol; symbol is a safe text fallback when no index is attached.", "inputSchema": map[string]any{"type": "object", "required": []string{"query"}, "properties": map[string]any{"query": map[string]any{"type": "string"}, "mode": map[string]any{"type": "string", "enum": []string{"text", "symbol"}}, "path": map[string]any{"type": "string"}, "case_sensitive": map[string]any{"type": "boolean"}, "max_results": map[string]any{"type": "integer", "minimum": 1, "maximum": 100}}, "additionalProperties": false}},
+		{"name": "stage_file_change", "description": "Validate and stage one UTF-8 create/update proposal. It never writes the workspace; the application aggregates proposals into one PatchSet for explicit TUI Apply/Reject.", "inputSchema": map[string]any{"type": "object", "required": []string{"path", "content", "if_sha256"}, "properties": map[string]any{"path": map[string]any{"type": "string"}, "content": map[string]any{"type": "string"}, "if_sha256": map[string]any{"type": "string"}}, "additionalProperties": false}},
 	}
 }
 
 func (s projectServer) call(ctx context.Context, name string, args map[string]any) map[string]any {
 	switch name {
 	case "git_branch":
+		if err := rejectUnknownProjectArgs(args); err != nil {
+			return projectToolError("invalid_arguments", err.Error())
+		}
 		branch, branchErr := s.git(ctx, "symbolic-ref", "--short", "HEAD")
 		head, headErr := s.git(ctx, "rev-parse", "HEAD")
 		if headErr != nil {
@@ -113,6 +122,12 @@ func (s projectServer) call(ctx context.Context, name string, args map[string]an
 		}
 		return projectToolResult(map[string]any{"branch": strings.TrimSpace(branch.output), "head": strings.TrimSpace(head.output), "detached": branchErr != nil})
 	case "git_list_files":
+		if err := rejectUnknownProjectArgs(args, "path"); err != nil {
+			return projectToolError("invalid_arguments", err.Error())
+		}
+		if _, _, err := optionalProjectStringArg(args, "path"); err != nil {
+			return projectToolError("invalid_arguments", err.Error())
+		}
 		path, err := s.pathArg(args)
 		if err != nil {
 			return projectToolError("invalid_path", err.Error())
@@ -128,19 +143,31 @@ func (s projectServer) call(ctx context.Context, name string, args map[string]an
 		files := nonEmptyLines(result.output)
 		return projectToolResult(map[string]any{"files": files, "count": len(files), "truncated": result.truncated})
 	case "git_diff":
+		if err := rejectUnknownProjectArgs(args, "scope", "path"); err != nil {
+			return projectToolError("invalid_arguments", err.Error())
+		}
+		if _, _, err := optionalProjectStringArg(args, "path"); err != nil {
+			return projectToolError("invalid_arguments", err.Error())
+		}
 		path, err := s.pathArg(args)
 		if err != nil {
 			return projectToolError("invalid_path", err.Error())
 		}
-		scope, _ := args["scope"].(string)
+		scope, scopeSupplied, err := optionalProjectStringArg(args, "scope")
+		if err != nil {
+			return projectToolError("invalid_arguments", err.Error())
+		}
+		if !scopeSupplied {
+			scope = "all"
+		}
 		switch scope {
-		case "", "all", "staged", "unstaged":
+		case "all", "staged", "unstaged":
 		default:
-			return projectToolError("invalid_scope", "scope must be all, staged, or unstaged")
+			return projectToolError("invalid_arguments", "scope must be all, staged, or unstaged")
 		}
 		argv := []string{"diff", "--no-ext-diff", "--unified=3"}
 		switch scope {
-		case "all", "":
+		case "all":
 			argv = append(argv, "HEAD")
 		case "staged":
 			argv = append(argv, "--cached")
@@ -152,15 +179,175 @@ func (s projectServer) call(ctx context.Context, name string, args map[string]an
 		if err != nil {
 			return projectToolError("git_failed", err.Error())
 		}
-		return projectToolResult(map[string]any{"scope": firstNonEmpty(scope, "all"), "path": path, "patch": result.output, "bytes": len(result.output), "truncated": result.truncated})
+		return projectToolResult(map[string]any{"scope": scope, "path": path, "patch": result.output, "bytes": len(result.output), "truncated": result.truncated})
+	case "read_file":
+		if err := rejectUnknownProjectArgs(args, "path", "start_line", "max_lines"); err != nil {
+			return projectToolError("invalid_arguments", err.Error())
+		}
+		path, err := requiredProjectStringArg(args, "path")
+		if err != nil {
+			return projectToolError("invalid_arguments", err.Error())
+		}
+		start, err := optionalProjectIntegerArg(args, "start_line", 1, 1<<30)
+		if err != nil {
+			return projectToolError("invalid_arguments", err.Error())
+		}
+		max, err := optionalProjectIntegerArg(args, "max_lines", 1, 2000)
+		if err != nil {
+			return projectToolError("invalid_arguments", err.Error())
+		}
+		file, truncated, err := workspace.Workspace{Root: s.root}.Read(path, start, max)
+		if err != nil {
+			return projectToolError("invalid_file", err.Error())
+		}
+		return projectToolResult(map[string]any{"path": file.Path, "content": file.Content, "sha256": file.SHA256, "lines": file.Lines, "truncated": truncated})
+	case "search_project":
+		if err := rejectUnknownProjectArgs(args, "query", "mode", "path", "case_sensitive", "max_results"); err != nil {
+			return projectToolError("invalid_arguments", err.Error())
+		}
+		query, err := requiredProjectStringArg(args, "query")
+		if err != nil {
+			return projectToolError("invalid_arguments", err.Error())
+		}
+		path, _, err := optionalProjectStringArg(args, "path")
+		if err != nil {
+			return projectToolError("invalid_arguments", err.Error())
+		}
+		caseSensitive, _, err := optionalProjectBoolArg(args, "case_sensitive")
+		if err != nil {
+			return projectToolError("invalid_arguments", err.Error())
+		}
+		max, err := optionalProjectIntegerArg(args, "max_results", 1, 100)
+		if err != nil {
+			return projectToolError("invalid_arguments", err.Error())
+		}
+		mode := "text"
+		if suppliedMode, ok, modeErr := optionalProjectStringArg(args, "mode"); modeErr != nil {
+			return projectToolError("invalid_arguments", modeErr.Error())
+		} else if ok {
+			switch suppliedMode {
+			case "text", "symbol":
+				mode = suppliedMode
+			default:
+				return projectToolError("invalid_arguments", "mode must be text or symbol")
+			}
+		}
+		matches, truncated, err := (workspace.Workspace{Root: s.root}).Search(query, path, caseSensitive, max)
+		if err != nil {
+			return projectToolError("invalid_search", err.Error())
+		}
+		return projectToolResult(map[string]any{"query": query, "mode": mode, "degraded": mode == "symbol", "matches": matches, "count": len(matches), "truncated": truncated})
+	case "stage_file_change":
+		if err := rejectUnknownProjectArgs(args, "path", "content", "if_sha256"); err != nil {
+			return projectToolError("invalid_arguments", err.Error())
+		}
+		path, err := requiredProjectStringArg(args, "path")
+		if err != nil {
+			return projectToolError("invalid_arguments", err.Error())
+		}
+		content, err := requiredProjectStringArg(args, "content")
+		if err != nil {
+			return projectToolError("invalid_arguments", err.Error())
+		}
+		base, err := requiredProjectStringArg(args, "if_sha256")
+		if err != nil {
+			return projectToolError("invalid_arguments", err.Error())
+		}
+		ws := workspace.Workspace{Root: s.root}
+		if err := ws.ValidateChanges([]workspace.Change{{Path: path, Content: content, IfSHA256: base}}); err != nil {
+			return projectToolError("invalid_change", err.Error())
+		}
+		safePath, _ := ws.SafePath(path)
+		operation := "update"
+		if base == "absent" {
+			operation = "create"
+		}
+		return projectToolResult(map[string]any{"staged": true, "path": safePath, "operation": operation, "new_sha256": workspace.Hash([]byte(content)), "bytes": len(content), "workspace_written": false})
 	default:
 		return projectToolError("unknown_tool", "unknown project Git tool")
 	}
 }
 
+func rejectUnknownProjectArgs(args map[string]any, allowed ...string) error {
+	known := make(map[string]bool, len(allowed))
+	for _, name := range allowed {
+		known[name] = true
+	}
+	for name := range args {
+		if !known[name] {
+			return fmt.Errorf("unknown argument %q", name)
+		}
+	}
+	return nil
+}
+
+func requiredProjectStringArg(args map[string]any, name string) (string, error) {
+	value, ok := args[name]
+	if !ok {
+		return "", fmt.Errorf("%s is required", name)
+	}
+	text, ok := value.(string)
+	if !ok {
+		return "", fmt.Errorf("%s must be a string", name)
+	}
+	return text, nil
+}
+
+func optionalProjectStringArg(args map[string]any, name string) (string, bool, error) {
+	value, ok := args[name]
+	if !ok {
+		return "", false, nil
+	}
+	text, ok := value.(string)
+	if !ok {
+		return "", true, fmt.Errorf("%s must be a string", name)
+	}
+	return text, true, nil
+}
+
+func optionalProjectBoolArg(args map[string]any, name string) (bool, bool, error) {
+	value, ok := args[name]
+	if !ok {
+		return false, false, nil
+	}
+	flag, ok := value.(bool)
+	if !ok {
+		return false, true, fmt.Errorf("%s must be a boolean", name)
+	}
+	return flag, true, nil
+}
+
+func optionalProjectIntegerArg(args map[string]any, name string, minimum, maximum int) (int, error) {
+	value, ok := args[name]
+	if !ok {
+		return 0, nil
+	}
+	var number float64
+	switch typed := value.(type) {
+	case float64:
+		number = typed
+	case float32:
+		number = float64(typed)
+	case int:
+		number = float64(typed)
+	case int32:
+		number = float64(typed)
+	case int64:
+		number = float64(typed)
+	default:
+		return 0, fmt.Errorf("%s must be an integer", name)
+	}
+	if math.IsNaN(number) || math.IsInf(number, 0) || math.Trunc(number) != number {
+		return 0, fmt.Errorf("%s must be an integer", name)
+	}
+	if number < float64(minimum) || number > float64(maximum) {
+		return 0, fmt.Errorf("%s must be between %d and %d", name, minimum, maximum)
+	}
+	return int(number), nil
+}
+
 func (s projectServer) pathArg(args map[string]any) (string, error) {
 	value, _ := args["path"].(string)
-	value = strings.TrimSpace(value)
 	if value == "" {
 		return "", nil
 	}
@@ -223,15 +410,14 @@ func (w *cappedWriter) Write(p []byte) (int, error) {
 
 func (w *cappedWriter) String() string { return w.builder.String() }
 
-func projectGitRoot(ctx context.Context, workspace string) (string, error) {
+func projectGitRoot(ctx context.Context, dir string) (string, error) {
 	ctx, cancel := context.WithTimeout(ctx, projectToolTimeout)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, "git", "-C", workspace, "rev-parse", "--show-toplevel")
-	out, err := cmd.Output()
+	ws, err := workspace.Open(ctx, dir)
 	if err != nil {
-		return "", fmt.Errorf("not_git_repo: %w", err)
+		return "", err
 	}
-	return strings.TrimSpace(string(out)), nil
+	return ws.Root, nil
 }
 
 func projectToolResult(value any) map[string]any {
@@ -247,18 +433,10 @@ func projectToolError(code, message string) map[string]any {
 func nonEmptyLines(text string) []string {
 	var out []string
 	for _, line := range strings.Split(text, "\n") {
-		if line = strings.TrimSpace(line); line != "" {
+		line = strings.TrimSuffix(line, "\r")
+		if line != "" {
 			out = append(out, line)
 		}
 	}
 	return out
-}
-
-func firstNonEmpty(values ...string) string {
-	for _, value := range values {
-		if strings.TrimSpace(value) != "" {
-			return value
-		}
-	}
-	return ""
 }

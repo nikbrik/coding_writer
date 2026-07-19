@@ -27,19 +27,19 @@ func TestStagePromptPlanningForCodeTasksAvoidsManualShellSteps(t *testing.T) {
 	}
 }
 
-func TestStagePromptExecutionTurnsFileCreationStepsIntoCodeArtifacts(t *testing.T) {
+func TestStagePromptExecutionUsesWorkspacePatchTools(t *testing.T) {
 	factory := NewStagePromptFactory(NewStagePolicyRegistry())
 	prompt, err := factory.StagePrompt(app.StageExecution, ActionExecutePlanStep)
 	if err != nil {
 		t.Fatal(err)
 	}
 	for _, want := range []string{
-		"fenced code block or unified diff",
-		"If the current plan item is setup-only",
-		"next implementation or test artifact from the approved plan",
-		"If the current plan item says to create a directory or file",
-		"do not output shell commands",
-		"output the file contents or unified diff",
+		"autonomously use the attached project tools",
+		"stage_file_change",
+		"exact staged paths in changed_artifacts",
+		`verification=["pending user Apply"]`,
+		"explicit TUI Apply/Reject",
+		"Do not substitute fenced code",
 	} {
 		if !strings.Contains(prompt, want) {
 			t.Fatalf("execution prompt missing %q:\n%s", want, prompt)

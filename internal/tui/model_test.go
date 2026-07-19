@@ -33,6 +33,8 @@ type fakeBackend struct {
 	ragActions       []RAGPendingAction
 	models           []string
 	badModels        map[string]bool
+	patchSet         *PatchSetView
+	patchDecisions   []string
 }
 
 func (f *fakeBackend) Config() app.AppConfig { return f.config }
@@ -64,6 +66,33 @@ func (f *fakeBackend) LatestPendingProposal(ctx context.Context, sessionID strin
 		return app.MemoryProposal{}, false, nil
 	}
 	return *f.proposal, true, nil
+}
+func (f *fakeBackend) PendingPatchSet(ctx context.Context, patchSetID string) (*PatchSetView, error) {
+	if f.patchSet == nil || f.patchSet.ID != patchSetID {
+		return nil, errors.New("patchset missing")
+	}
+	copy := *f.patchSet
+	return &copy, nil
+}
+func (f *fakeBackend) ApplyPatchSet(ctx context.Context, sessionID, patchSetID, expectedDiff string) (ChatResponse, error) {
+	f.patchDecisions = append(f.patchDecisions, "apply:"+patchSetID)
+	patch := *f.patchSet
+	patch.Status = "applied"
+	f.patchSet = &patch
+	if f.task != nil {
+		f.task.PendingPatchSetID = ""
+	}
+	return ChatResponse{OK: true, PatchSet: &patch, Task: f.task, AppliedArtifacts: append([]string(nil), patch.Files...)}, nil
+}
+func (f *fakeBackend) RejectPatchSet(ctx context.Context, sessionID, patchSetID string) (ChatResponse, error) {
+	f.patchDecisions = append(f.patchDecisions, "reject:"+patchSetID)
+	patch := *f.patchSet
+	patch.Status = "rejected"
+	f.patchSet = &patch
+	if f.task != nil {
+		f.task.PendingPatchSetID = ""
+	}
+	return ChatResponse{OK: true, PatchSet: &patch, Task: f.task}, nil
 }
 func (f *fakeBackend) ListModels(ctx context.Context) (ModelCatalog, error) {
 	return ModelCatalog{Models: f.models, Favorites: f.config.FavoriteModels, Active: f.config.ActiveModel}, nil
@@ -136,6 +165,135 @@ func TestPlanViewShowsTaskMemory(t *testing.T) {
 		if !strings.Contains(view, want) {
 			t.Fatalf("plan view missing %q:\n%s", want, view)
 		}
+	}
+}
+
+func TestFilesViewShowsCompleteMultiFileDiff(t *testing.T) {
+	diff := "diff --git a/README.md b/README.md\n--- a/README.md\n+++ b/README.md\n@@ -1,1 +1,1 @@\n-old\n+new\ndiff --git a/docs/map.md b/docs/map.md\n--- /dev/null\n+++ b/docs/map.md\n@@ -0,0 +1,1 @@\n+last marker\n+" + strings.Repeat("Z", 160) + "ENDMARK"
+	m := Model{patchSet: &PatchSetView{ID: "patch_1", Status: "pending", Files: []string{"README.md", "docs/map.md"}, UnifiedDiff: diff}}
+	view := m.filesView(48)
+	for _, want := range []string{"diff --git a/README.md", "diff --git a/docs/map.md", "+last marker", "ENDMARK"} {
+		if !strings.Contains(view, want) {
+			t.Fatalf("full diff missing %q:\n%s", want, view)
+		}
+	}
+}
+
+func TestFilesViewQuotesExactPathWhitespace(t *testing.T) {
+	m := Model{patchSet: &PatchSetView{ID: "patch_1", Status: "pending", Files: []string{"docs/name "}}}
+	if view := m.filesView(80); !strings.Contains(view, `"docs/name "`) {
+		t.Fatalf("exact path whitespace is not visible:\n%s", view)
+	}
+}
+
+func TestTaskEvidenceRefsKeepsAllAppliedPatchesAndLatestValidation(t *testing.T) {
+	task := app.TaskState{AppliedPatchEvidence: []string{"patch-one", "patch-two"}, ValidationEvidence: []string{"patch-two", "validation"}}
+	got := taskEvidenceRefs(task)
+	want := []string{"patch-one", "patch-two", "validation"}
+	if len(got) != len(want) {
+		t.Fatalf("evidence refs=%#v want=%#v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("evidence refs=%#v want=%#v", got, want)
+		}
+	}
+}
+
+func TestTaskClearedDropsTaskScopedViewImmediately(t *testing.T) {
+	task := &app.TaskState{ID: "task_old"}
+	m := Model{
+		task:             task,
+		evidence:         []EvidenceView{{ID: "evidence_old"}},
+		appliedArtifacts: []string{"README.md"},
+		patchSet:         &PatchSetView{ID: "patch_old", Status: "applied"},
+	}
+
+	m.applySlashResponse(SlashResponse{TaskCleared: true})
+
+	if m.task != nil || len(m.evidence) != 0 || len(m.appliedArtifacts) != 0 || m.patchSet != nil {
+		t.Fatalf("cleared task retained task-scoped view: task=%+v evidence=%+v artifacts=%+v patch=%+v", m.task, m.evidence, m.appliedArtifacts, m.patchSet)
+	}
+}
+
+func TestTaskIDChangeDropsPreviousTaskScopedView(t *testing.T) {
+	fake := &fakeBackend{}
+	m := NewModel(context.Background(), fake)
+	m.task = &app.TaskState{ID: "task_old"}
+	m.evidence = []EvidenceView{{ID: "evidence_old"}}
+	m.appliedArtifacts = []string{"README.md"}
+	m.patchSet = &PatchSetView{ID: "patch_old", Status: "applied"}
+
+	m.applyResponse(ChatResponse{Task: &app.TaskState{ID: "task_new"}}, 0)
+
+	if m.task == nil || m.task.ID != "task_new" {
+		t.Fatalf("new task was not selected: %+v", m.task)
+	}
+	if len(m.evidence) != 0 || len(m.appliedArtifacts) != 0 || m.patchSet != nil {
+		t.Fatalf("new task inherited old task view: evidence=%+v artifacts=%+v patch=%+v", m.evidence, m.appliedArtifacts, m.patchSet)
+	}
+}
+
+func TestSameTaskRefreshPreservesTaskScopedView(t *testing.T) {
+	task := &app.TaskState{ID: "task_same", Stage: app.StageExecution}
+	patch := &PatchSetView{ID: "patch_same", Status: "applied"}
+	m := NewModel(context.Background(), &fakeBackend{})
+	m.task = task
+	m.evidence = []EvidenceView{{ID: "evidence_same"}}
+	m.appliedArtifacts = []string{"README.md"}
+	m.patchSet = patch
+
+	updated, _ := m.Update(initialLoadedMsg{mode: "refresh", task: &app.TaskState{ID: "task_same", Stage: app.StageValidation}, patchSet: patch})
+	got := updated.(Model)
+
+	if got.task == nil || got.task.ID != "task_same" || got.task.Stage != app.StageValidation {
+		t.Fatalf("same task was not refreshed: %+v", got.task)
+	}
+	if len(got.evidence) != 1 || got.evidence[0].ID != "evidence_same" || len(got.appliedArtifacts) != 1 || got.appliedArtifacts[0] != "README.md" {
+		t.Fatalf("same task refresh lost scoped view: evidence=%+v artifacts=%+v", got.evidence, got.appliedArtifacts)
+	}
+}
+
+func TestColdStartupRestoresOnlyPendingPatchTask(t *testing.T) {
+	task := &app.TaskState{ID: "task_patch", Stage: app.StageExecution, Status: app.TaskStatusActive, ExpectedAction: app.ExpectedUserConfirmation, PendingPatchSetID: "patch_1"}
+	patch := &PatchSetView{ID: "patch_1", Status: "pending", DiffSHA256: "sha", Files: []string{"docs/map.md"}, UnifiedDiff: "+map"}
+	fake := &fakeBackend{task: task, patchSet: patch}
+	m := NewModel(context.Background(), fake)
+	updated, _ := m.Update(m.loadInitial()())
+	got := updated.(Model)
+	if got.task == nil || got.task.ID != task.ID || got.patchSet == nil || got.patchSet.ID != patch.ID {
+		t.Fatalf("pending patch not restored: task=%#v patch=%#v", got.task, got.patchSet)
+	}
+}
+
+func TestPausedPendingPatchRequiresResumeBeforeDecision(t *testing.T) {
+	task := &app.TaskState{ID: "task_patch", Stage: app.StageExecution, Status: app.TaskStatusPaused, ExpectedAction: app.ExpectedUserConfirmation, PendingPatchSetID: "patch_1"}
+	m := NewModel(context.Background(), &fakeBackend{task: task})
+	m.task = task
+	m.patchSet = &PatchSetView{ID: "patch_1", Status: "pending", Files: []string{"README.md"}}
+	if _, ok := m.decisionMenu(); ok {
+		t.Fatal("paused task exposed Apply/Reject actions")
+	}
+	if footer := m.footerView(); !strings.Contains(footer, "p pause/resume") {
+		t.Fatalf("paused patch has no resume hint: %s", footer)
+	}
+}
+
+func TestResumeReconciliationClearsStalePatchMenu(t *testing.T) {
+	m := NewModel(context.Background(), &fakeBackend{})
+	m.task = &app.TaskState{ID: "task_patch", Stage: app.StageExecution, Status: app.TaskStatusPaused, ExpectedAction: app.ExpectedUserConfirmation, PendingPatchSetID: "patch_1"}
+	m.patchSet = &PatchSetView{ID: "patch_1", Status: "pending", Files: []string{"README.md"}}
+	resumed := *m.task
+	resumed.Status = app.TaskStatusActive
+	resumed.ExpectedAction = app.ExpectedLLMResponse
+	resumed.PendingPatchSetID = ""
+	next, _ := m.Update(taskActionMsg{task: resumed})
+	m = next.(Model)
+	if m.patchSet != nil {
+		t.Fatalf("terminal patch remained after resume reconciliation: %+v", m.patchSet)
+	}
+	if _, ok := m.decisionMenu(); ok {
+		t.Fatal("stale Apply/Reject menu remained after reconciliation")
 	}
 }
 func (f *fakeBackend) SelectSession(ctx context.Context, sessionID, currentSessionID string) (SlashResponse, error) {
@@ -2140,6 +2298,35 @@ func TestStartupDoesNotLoadOldAuditOrPendingProposal(t *testing.T) {
 	}
 	if msg.task != nil || len(msg.audit) != 0 || msg.proposal != nil || fake.auditCalls != 0 {
 		t.Fatalf("startup should not load old task/chat context: task=%v audit=%d proposal=%v auditCalls=%d", msg.task, len(msg.audit), msg.proposal, fake.auditCalls)
+	}
+}
+
+func TestFreshStartupShowsCompactWorkspacePatchRecoveryWithoutAttachingTask(t *testing.T) {
+	task := &app.TaskState{ID: "task_old", Title: "private old task", Stage: app.StageExecution, Status: app.TaskStatusActive, ExpectedAction: app.ExpectedLLMResponse, Decisions: []string{"accepted_execution: workspace patch applied: patch_test"}}
+	m := NewModel(context.Background(), &fakeBackend{task: task})
+	m.width, m.height = 140, 36
+	next, _ := m.Update(m.loadInitial()().(initialLoadedMsg))
+	m = next.(Model)
+	view := m.View()
+	if m.task != nil || !strings.Contains(view, "workspace patch restored") || !strings.Contains(view, "workspace patch applied: patch_test") {
+		t.Fatalf("compact recovery event missing or task attached: task=%+v\n%s", m.task, view)
+	}
+	if strings.Contains(view, "private old task") {
+		t.Fatalf("recovery event leaked old task context:\n%s", view)
+	}
+}
+
+func TestStartupSurfacesMissingPendingPatchSet(t *testing.T) {
+	task := &app.TaskState{ID: "task_pending", Stage: app.StageExecution, Status: app.TaskStatusActive, ExpectedAction: app.ExpectedUserConfirmation, PendingPatchSetID: "patch_missing"}
+	m := NewModel(context.Background(), &fakeBackend{task: task})
+	msg := m.loadInitial()().(initialLoadedMsg)
+	if msg.err == nil || app.AsError(msg.err).Code != "pending_patchset_restore_failed" || msg.task == nil {
+		t.Fatalf("missing pending PatchSet was hidden: task=%+v err=%v", msg.task, msg.err)
+	}
+	next, _ := m.Update(msg)
+	m = next.(Model)
+	if m.err == nil || m.err.Code != "pending_patchset_restore_failed" || !strings.Contains(m.View(), "cannot restore pending workspace patch") {
+		t.Fatalf("restore failure is not visible: err=%+v\n%s", m.err, m.View())
 	}
 }
 

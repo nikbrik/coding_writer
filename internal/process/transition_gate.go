@@ -77,6 +77,7 @@ func sameTaskForTransition(current, expected app.TaskState) bool {
 		current.PlanningApprovalOriginalReply == expected.PlanningApprovalOriginalReply &&
 		current.PlanningApprovalPlanID == expected.PlanningApprovalPlanID &&
 		current.PlanningApprovalAllowedTransition == expected.PlanningApprovalAllowedTransition &&
+		current.PendingPatchSetID == expected.PendingPatchSetID &&
 		current.LastAcceptedExecutionID == expected.LastAcceptedExecutionID &&
 		current.LastValidationID == expected.LastValidationID &&
 		current.ValidationStatus == expected.ValidationStatus &&

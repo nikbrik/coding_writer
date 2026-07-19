@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"path/filepath"
 	"sort"
 	"strings"
 	"time"
@@ -679,6 +680,7 @@ func (c *ProcessController) RunExchange(ctx context.Context, input ExchangeInput
 	}
 
 	var lastRaw string
+	var lastStagedChanges []StagedFileChange
 	var parsed ParsedResponse
 	var parseErr error
 	var validatorErrors []string
@@ -708,6 +710,7 @@ func (c *ProcessController) RunExchange(ctx context.Context, input ExchangeInput
 		trustedEvidence = append(trustedEvidence, c.sessionMCPAuditEvidence(sessionID)...)
 		trustedEvidence = append(trustedEvidence, completion.TrustedEvidence...)
 		lastRaw = res.Message.Content
+		lastStagedChanges = append([]StagedFileChange(nil), completion.StagedChanges...)
 		result.Model = res.Model
 		validatorErrors = nil
 		if ragAnswerContractApplies(action, input.RAGContext) {
@@ -736,6 +739,13 @@ func (c *ProcessController) RunExchange(ctx context.Context, input ExchangeInput
 		if parseErr == nil {
 			normalizeParsedActionForOutput(stage, &parsed)
 			parsed.TrustedEvidence = append([]string(nil), trustedEvidence...)
+			for _, change := range completion.StagedChanges {
+				parsed.StagedArtifacts = append(parsed.StagedArtifacts, change.Path)
+			}
+			if len(parsed.StagedArtifacts) == 0 && parsed.Execution != nil && hasExactNonEmpty(parsed.Execution.ChangedArtifacts) {
+				parsed.AppliedArtifacts = c.workspacePatchEvidencePaths(taskPtr, sessionID, trustedEvidence)
+			}
+			parsed.WorkspaceStageAvailable = completion.WorkspaceStageAvailable
 			if len(validatorErrors) == 0 && c.SemanticValidator != nil && !input.MinimalValidation {
 				validatorErrors = RunStructuralValidators(parsed)
 				if len(validatorErrors) == 0 {
@@ -843,6 +853,7 @@ func (c *ProcessController) RunExchange(ctx context.Context, input ExchangeInput
 	}
 
 	result.Answer = lastRaw
+	result.StagedChanges = append([]StagedFileChange(nil), lastStagedChanges...)
 	result.Messages = messages
 	result.RenderedPrompt = renderMessages(messages)
 
@@ -889,7 +900,7 @@ func (c *ProcessController) RunExchange(ctx context.Context, input ExchangeInput
 		}
 		taskPtr = &state
 	}
-	if transitionCandidate == nil && taskPtr != nil && stage == app.StageExecution && parsed.Execution != nil {
+	if transitionCandidate == nil && taskPtr != nil && stage == app.StageExecution && parsed.Execution != nil && len(parsed.StagedArtifacts) == 0 {
 		if _, err := c.Tasks.RecordAcceptedExecution(parsed.Execution.Summary, input.TrustedEvidence); err != nil {
 			return result, err
 		}
@@ -1142,6 +1153,9 @@ func shouldSkipBrokenSemanticValidator(err error, parsed ParsedResponse) bool {
 	if parsed.Stage != app.StageExecution || parsed.Execution == nil {
 		return false
 	}
+	if len(parsed.StagedArtifacts) > 0 {
+		return false
+	}
 	return strings.TrimSpace(parsed.Execution.Deliverable) != ""
 }
 
@@ -1149,7 +1163,7 @@ func (c *ProcessController) continueAfterPlanningApproval(ctx context.Context, i
 	fallback := &ExchangeResult{Answer: "planning proposal approved", Model: c.Model, Proposal: noSaveProposal(sessionID), Transition: transition}
 	next := input
 	next.SessionID = sessionID
-	next.Input = "Продолжи выполнение текущего шага утвержденного плана. Не повторяй исходные требования. Если текущий шаг является только подготовкой окружения/каталога/пакета, объедини его со следующим implementation/test artifact из approved plan и верни этот конкретный artifact сейчас. Если нет trusted_evidence, не заявляй, что файлы созданы, код изменен, команды или тесты запущены; completed_steps и changed_artifacts должны быть пустыми, verification должна быть [\"not run\"], next_signal должен быть continue_execution, пока план не исчерпан. Для implementation code tasks в поле deliverable дай код для текущего шага в fenced code block или unified diff, который пользователь может применить. Для read-only verification tasks не выдумывай code diff; если нужен trusted tool evidence, дай явный blocker. Не возвращай только progress metadata."
+	next.Input = "Продолжи выполнение текущего шага утвержденного плана. Сам найди и прочитай нужные файлы через доступные project tools. Для каждого create/update вызови stage_file_change с полным новым UTF-8 content и точным if_sha256 из read_file либо absent для нового файла. Не подменяй staging fenced code block. После успешного staging верни exact staged paths в changed_artifacts, completed_steps=[], verification=[\"pending user Apply\"], next_signal=continue_execution и остановись для TUI Apply/Reject. Не заявляй, что staged файлы уже применены."
 	next.RenderOnly = false
 	next.ActionKind = ActionExecutePlanStep
 	next.TrustedEvidence = nil
@@ -1172,11 +1186,14 @@ func (c *ProcessController) continueAfterPlanningApproval(ctx context.Context, i
 	}
 	current := result
 	for i := 1; i < c.autoExecutionLimit(transition); i++ {
+		if len(current.StagedChanges) > 0 {
+			break
+		}
 		parsed, ok := parseExecutionAnswer(current.Answer)
 		if !ok || parsed.NextSignal != "continue_execution" || hasNonEmpty(parsed.Blockers) {
 			break
 		}
-		next.Input = "Продолжай выполнение следующего шага утвержденного плана автоматически. Не жди дополнительной команды пользователя. Если текущий шаг является только подготовкой окружения/каталога/пакета, объедини его со следующим implementation/test artifact из approved plan и верни этот конкретный artifact сейчас. Если нет trusted_evidence, не заявляй, что файлы созданы, код изменен, команды или тесты запущены; completed_steps и changed_artifacts должны быть пустыми, verification должна быть [\"not run\"], next_signal должен быть continue_execution, пока план не исчерпан. Для implementation code tasks дай код для текущего шага в fenced code block или unified diff. Для read-only verification tasks не выдумывай code diff; если нужен trusted tool evidence, дай явный blocker."
+		next.Input = "Продолжай следующий шаг approved plan. Используй attached project tools: search/read перед изменением, затем stage_file_change для каждого create/update. После staging остановись для TUI Apply/Reject: exact paths в changed_artifacts, completed_steps=[], verification=[\"pending user Apply\"], next_signal=continue_execution. Не возвращай fenced implementation вместо tool call и не заявляй Apply до решения пользователя."
 		next.ActionKind = ActionExecutePlanStep
 		next.TrustedEvidence = nil
 		more, err := c.RunExchange(ctx, next)
@@ -1447,6 +1464,15 @@ func (c *ProcessController) resolveProcessState(input ExchangeInput) (resolvedPr
 
 	if taskPtr != nil && taskPtr.Status == app.TaskStatusPaused && (action != ActionAnswerQuestion || isPausedTaskScopedInput(input.Input)) {
 		return resolvedProcessState{}, app.NewError(app.CategoryValidation, "task_paused", "task is paused; resume before continuing", nil)
+	}
+	if taskPtr != nil && !input.RenderOnly && strings.TrimSpace(taskPtr.PendingPatchSetID) != "" {
+		return resolvedProcessState{}, app.ErrorWithHint(
+			app.CategoryValidation,
+			"pending_patchset_resolution_required",
+			"pending workspace patch must be applied or rejected before continuing the task",
+			"use the TUI Apply or Reject action for patchset "+taskPtr.PendingPatchSetID,
+			nil,
+		)
 	}
 
 	if stage == app.StageDone {
@@ -1862,10 +1888,37 @@ func (c *ProcessController) reviewerEvidenceContext(task *app.TaskState, session
 	return out
 }
 
+func (c *ProcessController) workspacePatchEvidencePaths(task *app.TaskState, sessionID string, refs []string) []string {
+	if c == nil || c.Tasks == nil || task == nil || strings.TrimSpace(c.Tasks.StorageDir) == "" {
+		return nil
+	}
+	records, err := NewTrustedEvidenceStore(c.Tasks.StorageDir).Validate(task.ID, sessionID, refs)
+	if err != nil {
+		return nil
+	}
+	seen := map[string]bool{}
+	paths := []string{}
+	for _, record := range records {
+		if record.Kind != "workspace_patch" {
+			continue
+		}
+		for _, path := range record.Paths {
+			if path != "" && !seen[path] {
+				seen[path] = true
+				paths = append(paths, path)
+			}
+		}
+	}
+	sort.Strings(paths)
+	return paths
+}
+
 type primaryCompletion struct {
-	Response        providers.CompletionResponse
-	TrustedEvidence []string
-	ProviderInfo    *ProviderInfoResult
+	Response                providers.CompletionResponse
+	TrustedEvidence         []string
+	ProviderInfo            *ProviderInfoResult
+	StagedChanges           []StagedFileChange
+	WorkspaceStageAvailable bool
 }
 
 func (c *ProcessController) completePrimary(ctx context.Context, sessionID string, task *app.TaskState, stage app.TaskStage, action ActionKind, input ExchangeInput, messages []app.ChatMessage) (primaryCompletion, error) {
@@ -1890,7 +1943,7 @@ func (c *ProcessController) completePrimary(ctx context.Context, sessionID strin
 			Model:   c.Model,
 		}}, nil
 	}
-	if (stage == app.StageExecution || stage == app.StageValidation) && c.AgentRunner != nil {
+	if (stage == app.StageExecution || stage == app.StageValidation) && c.AgentRunner != nil && c.ToolRunner == nil {
 		role := AgentRoleExecutor
 		if stage == app.StageValidation {
 			role = AgentRoleReviewer
@@ -1956,6 +2009,24 @@ func (c *ProcessController) completePrimaryChat(ctx context.Context, sessionID s
 		})
 		return primaryCompletion{Response: res}, err
 	}
+	policyTask := task
+	if policyTask == nil && c.Tasks != nil {
+		if current, currentErr := c.Tasks.Current(); currentErr == nil && strings.TrimSpace(current.ID) != "" {
+			policyTask = &current
+		} else if currentErr != nil && app.AsError(currentErr).Code != "missing_current_task" {
+			// Detached chat must not inherit task context, but an unreadable focus
+			// must still fail closed for direct-write tool policy.
+			policyTask = &app.TaskState{}
+		}
+	}
+	tools = toolsForStage(tools, policyTask, stage, action)
+	workspaceStageAvailable := false
+	for _, tool := range tools {
+		if isWorkspaceStageTool(tool) {
+			workspaceStageAvailable = true
+			break
+		}
+	}
 	if len(tools) == 0 {
 		if routeRequiresTools(ctx) {
 			return primaryCompletion{}, app.NewError(app.CategoryValidation, "required_tools_unavailable", "router selected a tool but no tool definition is available", nil)
@@ -1973,16 +2044,23 @@ func (c *ProcessController) completePrimaryChat(ctx context.Context, sessionID s
 	parallel := false
 	working := append([]app.ChatMessage(nil), messages...)
 	trustedEvidence := []string{}
-	allowedTools := make(map[string]bool, len(tools))
+	stagedChanges := []StagedFileChange{}
+	allowedDefs := make(map[string]providers.ToolDefinition, len(tools))
 	for _, tool := range tools {
-		allowedTools[tool.Function.Name] = true
+		allowedDefs[tool.Function.Name] = tool
 	}
 	requiredTools := requiredRouteTools(ctx)
+	for name := range requiredTools {
+		if _, ok := allowedDefs[name]; !ok {
+			delete(requiredTools, name)
+		}
+	}
 	calledTools := map[string]bool{}
 	var providerInfo *ProviderInfoResult
 	toolOrdinal := 0
 	executeToolCall := func(call app.ChatToolCall, model string) error {
-		if !allowedTools[call.Function.Name] {
+		definition, allowed := allowedDefs[call.Function.Name]
+		if !allowed {
 			return app.NewError(app.CategoryValidation, "unselected_tool_call", "model called a tool that was not selected", nil)
 		}
 		toolOrdinal++
@@ -1993,6 +2071,9 @@ func (c *ProcessController) completePrimaryChat(ctx context.Context, sessionID s
 			return err
 		}
 		working = append(working, toolMsg)
+		if change, ok := decodeStagedFileChange(definition, call, toolMsg); ok {
+			stagedChanges = append(stagedChanges, change)
+		}
 		calledTools[call.Function.Name] = true
 		trustedEvidence = append(trustedEvidence, toolTrustedEvidence(call.Function.Name, toolMsg.Content))
 		if call.Function.Name == ProviderInfoToolName {
@@ -2037,7 +2118,7 @@ func (c *ProcessController) completePrimaryChat(ctx context.Context, sessionID s
 				onDelta(final.Message.Content)
 			}
 		}
-		return primaryCompletion{Response: final, TrustedEvidence: trustedEvidence, ProviderInfo: providerInfo}, finalErr
+		return primaryCompletion{Response: final, TrustedEvidence: trustedEvidence, ProviderInfo: providerInfo, StagedChanges: stagedChanges, WorkspaceStageAvailable: workspaceStageAvailable}, finalErr
 	}
 	for i := 0; i < maxPrimaryToolCalls; i++ {
 		toolChoice := any("auto")
@@ -2056,11 +2137,11 @@ func (c *ProcessController) completePrimaryChat(ctx context.Context, sessionID s
 			ParallelToolCalls: &parallel,
 		})
 		if err != nil {
-			return primaryCompletion{Response: res, TrustedEvidence: trustedEvidence}, err
+			return primaryCompletion{Response: res, TrustedEvidence: trustedEvidence, StagedChanges: stagedChanges, WorkspaceStageAvailable: workspaceStageAvailable}, err
 		}
 		if len(res.ToolCalls) == 0 {
 			if missing := missingRequiredTools(requiredTools, calledTools); len(missing) > 0 {
-				if len(missing) == 1 && missing[0] == ProviderInfoToolName && allowedTools[ProviderInfoToolName] {
+				if _, providerInfoAllowed := allowedDefs[ProviderInfoToolName]; len(missing) == 1 && missing[0] == ProviderInfoToolName && providerInfoAllowed {
 					call := fallbackProviderInfoToolCall()
 					working = append(working, app.ChatMessage{
 						ID: app.NewID("msg"), Role: app.RoleAssistant, CreatedAt: time.Now().UTC(),
@@ -2089,9 +2170,9 @@ func (c *ProcessController) completePrimaryChat(ctx context.Context, sessionID s
 					OnDelta:     onDelta,
 					OnReasoning: onReasoning,
 				})
-				return primaryCompletion{Response: final, TrustedEvidence: trustedEvidence, ProviderInfo: providerInfo}, finalErr
+				return primaryCompletion{Response: final, TrustedEvidence: trustedEvidence, ProviderInfo: providerInfo, StagedChanges: stagedChanges, WorkspaceStageAvailable: workspaceStageAvailable}, finalErr
 			}
-			return primaryCompletion{Response: res, TrustedEvidence: trustedEvidence, ProviderInfo: providerInfo}, nil
+			return primaryCompletion{Response: res, TrustedEvidence: trustedEvidence, ProviderInfo: providerInfo, StagedChanges: stagedChanges, WorkspaceStageAvailable: workspaceStageAvailable}, nil
 		}
 		assistant := res.Message
 		assistant.ToolCalls = append([]app.ChatToolCall(nil), res.ToolCalls...)
@@ -2107,6 +2188,57 @@ func (c *ProcessController) completePrimaryChat(ctx context.Context, sessionID s
 		continue
 	}
 	return primaryCompletion{}, app.NewError(app.CategoryValidation, "mcp_tool_loop_limit", "MCP tool call limit reached", nil)
+}
+
+func toolsForStage(tools []providers.ToolDefinition, task *app.TaskState, stage app.TaskStage, action ActionKind) []providers.ToolDefinition {
+	allowStage := task != nil && stage == app.StageExecution && action == ActionExecutePlanStep && strings.TrimSpace(task.ApprovedPlanID) != "" && task.PlanningApprovalStatus == "approved" && strings.TrimSpace(task.PendingPatchSetID) == ""
+	out := make([]providers.ToolDefinition, 0, len(tools))
+	for _, tool := range tools {
+		if task != nil && tool.Permission == providers.ToolPermissionWrite {
+			continue
+		}
+		if isWorkspaceStageTool(tool) {
+			if !allowStage {
+				continue
+			}
+			out = append(out, tool)
+			continue
+		}
+		out = append(out, tool)
+	}
+	return out
+}
+
+func isWorkspaceStageTool(tool providers.ToolDefinition) bool {
+	return tool.Trust == providers.ToolTrustWorkspaceStage
+}
+
+func decodeStagedFileChange(tool providers.ToolDefinition, call app.ChatToolCall, result app.ChatMessage) (StagedFileChange, bool) {
+	if !isWorkspaceStageTool(tool) || tool.Function.Name != call.Function.Name {
+		return StagedFileChange{}, false
+	}
+	var args struct {
+		Path     string `json:"path"`
+		Content  string `json:"content"`
+		IfSHA256 string `json:"if_sha256"`
+	}
+	if json.Unmarshal([]byte(call.Function.Arguments), &args) != nil || args.Path == "" || strings.TrimSpace(args.IfSHA256) == "" {
+		return StagedFileChange{}, false
+	}
+	var envelope struct {
+		Tool    string `json:"tool"`
+		IsError bool   `json:"isError"`
+		Parsed  struct {
+			Staged           bool   `json:"staged"`
+			Path             string `json:"path"`
+			WorkspaceWritten bool   `json:"workspace_written"`
+		} `json:"parsed"`
+	}
+	canonicalArgPath := filepath.ToSlash(filepath.Clean(args.Path))
+	if json.Unmarshal([]byte(result.Content), &envelope) != nil || envelope.IsError || envelope.Tool != "stage_file_change" || !envelope.Parsed.Staged || envelope.Parsed.WorkspaceWritten || envelope.Parsed.Path != canonicalArgPath {
+		return StagedFileChange{}, false
+	}
+	return StagedFileChange{Path: envelope.Parsed.Path, Content: args.Content, IfSHA256: strings.TrimSpace(args.IfSHA256)}, true
 }
 
 func fallbackProviderInfoToolCall() app.ChatToolCall {

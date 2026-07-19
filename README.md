@@ -19,8 +19,9 @@ flowchart TD
     Prompt --> Model["Вызов модели"]
     Model --> Parse["Разбор ответа<br/>контракт текущего этапа"]
     Parse --> Validate["Проверка структуры и смысла"]
-    Validate --> Files["Применение файлов<br/>только безопасные пути"]
-    Files --> Verify["Доверенная проверка<br/>разрешённые команды"]
+    Validate --> Files["Подготовка PatchSet<br/>без записи в workspace"]
+    Files --> Approval["TUI: просмотр diff<br/>Apply или Reject"]
+    Approval --> Verify["Доверенная проверка<br/>после успешного Apply"]
     Verify --> Gate["Переход этапа<br/>после доказательств"]
     Gate --> Store["Сохранение<br/>задача, память, журнал"]
     Store --> UI["Читаемый вывод<br/>секции, код, доказательства"]
@@ -65,23 +66,31 @@ stateDiagram-v2
 
 ## Применение файлов
 
-В `execution` модель возвращает файлы в `deliverable`: заголовок файла и fenced code block. Приложение извлекает эти блоки, проверяет путь внутри рабочего репозитория, создаёт каталог и записывает файл.
+В `execution` ассистент сам читает и ищет данные в текущем Git workspace через
+встроенные project tools. Изменение файла сначала остаётся предложением:
+приложение проверяет путь, исходный SHA-256 и содержимое, объединяет предложения
+одного ответа в persisted PatchSet и показывает полный diff. До явного `Apply`
+workspace не меняется.
 
 ```mermaid
 flowchart TD
-    Execution["Ответ execution"] --> Blocks["Файлы из deliverable"]
-    Blocks --> SafePath["Проверка пути<br/>только внутри репозитория"]
-    SafePath --> Write["Создание или обновление файла"]
-    Write --> UI["Секция Files в чате"]
-    Write --> Verify["Проверка по критериям"]
+    Goal["Goal-level задача"] --> Inspect["Поиск и чтение файлов"]
+    Inspect --> Proposal["Предложения изменений<br/>без записи"]
+    Proposal --> Guard["Пути, SHA-256, лимиты,<br/>секреты и symlink"]
+    Guard --> Patch["Persisted PatchSet<br/>единый unified diff"]
+    Patch --> Files["TUI Files<br/>Apply или Reject"]
+    Files -->|Apply| Write["Атомарное изменение workspace"]
+    Files -->|Reject| Keep["Workspace без изменений"]
+    Write --> Evidence["Task-bound evidence<br/>с точными путями"]
 ```
 
 Ограничения:
 
-- запись идёт только внутри рабочего репозитория;
-- абсолютные пути, выход через `..` и небезопасные имена блокируются;
-- приложение пишет только файлы из структурированного результата текущей задачи;
-- после записи пользователь видит секцию `Files`;
+- абсолютные пути, выход через `..`, symlink и state-каталоги блокируются;
+- один PatchSet относится к одной задаче и одному workspace;
+- конфликт исходного SHA или HEAD останавливает весь multi-file Apply;
+- `Reject` и неуспешный Apply не оставляют частично записанный результат;
+- pending diff восстанавливается после restart с тем же storage;
 - доверенная проверка запускается уже по реальному workspace, а не по тексту ответа.
 
 ## Проверка
@@ -119,6 +128,7 @@ flowchart TD
     Storage --> Tasks["tasks/current.json<br/>tasks/<task>.json"]
     Storage --> Rules["invariants/project.jsonl<br/>правила"]
     Storage --> Proposals["sessions/<id>/memory_proposals.jsonl<br/>предложения памяти"]
+    Storage --> Patches["patchsets/*.json<br/>pending и terminal PatchSet"]
     Storage --> Evidence["trusted_evidence/*.json<br/>доказательства проверки"]
     Storage --> Audit["process_audit.jsonl<br/>журнал решений"]
 ```
@@ -160,7 +170,9 @@ sequenceDiagram
     participant C as Контроллер
     participant P as Обсуждение плана
     participant A as Исполнитель
-    participant F as Запись файлов
+    participant W as Project tools
+    participant S as PatchSet
+    participant F as Workspace
     participant V as Выбор проверки
     participant E as Доказательство
     participant G as Переход этапа
@@ -172,9 +184,13 @@ sequenceDiagram
     U->>C: Утверждает план
     C->>G: planning -> execution
     C->>A: Выполнить шаг
-    A-->>C: Результат с файлами
-    C->>F: Безопасно записать файлы
-    F-->>U: Секция Files
+    A->>W: Найти и прочитать файлы
+    A->>W: Предложить изменения без записи
+    W->>S: Проверить и собрать единый diff
+    S-->>U: Files: Apply / Reject
+    U->>S: Apply после просмотра
+    S->>F: Атомарно изменить файлы
+    F-->>C: Точные пути и evidence
     U->>C: Просит проверить
     C->>V: Найти безопасную команду проверки
     V->>E: Запустить разрешённую команду
@@ -213,6 +229,31 @@ read-only server. Он не получает shell и не может менят
 Git-факта TUI timeline показывает MCP tool call/result. Если RAG выключен или
 index отсутствует, `/help <вопрос>` останавливается с подсказкой `/rag setup`;
 он не скачивает модели и не строит index без approval.
+
+## Ассистент, работающий с файлами
+
+Для goal-level задачи `cw` сам получает безопасный доступ к workspace: читает
+файлы, ищет текст или символ по нескольким файлам и проверяет текущий diff.
+Если задача требует документацию или код, модель не пишет в workspace напрямую.
+Она вызывает `stage_file_change`; приложение собирает все предложения одного
+ответа в единый PatchSet и показывает его в панели **Files**.
+
+```text
+цель -> read_file/search_project -> stage_file_change (без записи)
+     -> единый PatchSet + diff -> TUI: Apply / Reject -> workspace
+```
+
+`Apply` повторно сравнивает SHA-256 исходных файлов, запрещает выход из Git
+root, symlink, `.git`, state-директории, бинарные данные и устаревшие изменения.
+При конфликте ни один файл не записывается. `Reject` также не меняет workspace.
+Это позволяет воспроизводимо выполнить, например: «найди использования API и
+создай карту файлов» или «сверь README с текущими schemas и обнови
+документацию». Старый `/help <вопрос>` остаётся изолированным read-only и не
+получает `stage_file_change`.
+
+Полный контракт, два сценария и real-TUI acceptance описаны в
+[`docs/day34-file-assistant-plan.md`](docs/day34-file-assistant-plan.md).
+Воспроизводимый driver: [`scripts/day34-tui-driver.sh`](scripts/day34-tui-driver.sh).
 
 ## Автоматическое ревью pull request
 

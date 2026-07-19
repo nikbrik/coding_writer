@@ -67,8 +67,13 @@ func (m *Manager) Start(title string) (app.TaskState, error) {
 	if validation.HasSecret(title) {
 		return app.TaskState{}, app.NewError(app.CategoryValidation, "secret_blocked", "secret-like task content cannot be saved", nil)
 	}
-	if current, err := m.currentSnapshot(); err == nil && current.State.Stage != app.StageDone && current.State.Status != app.TaskStatusPaused {
-		return app.TaskState{}, app.NewError(app.CategoryValidation, "task_already_exists", "a current task already exists; finish or archive it before starting a new one", nil)
+	if current, err := m.currentSnapshot(); err == nil {
+		if current.State.PendingPatchSetID != "" {
+			return app.TaskState{}, pendingPatchSetFocusError()
+		}
+		if current.State.Stage != app.StageDone && current.State.Status != app.TaskStatusPaused {
+			return app.TaskState{}, app.NewError(app.CategoryValidation, "task_already_exists", "a current task already exists; finish or archive it before starting a new one", nil)
+		}
 	}
 	now := time.Now().UTC()
 	state := app.TaskState{
@@ -159,13 +164,14 @@ func (m *Manager) SelectTask(id, sessionID string) (app.TaskState, error) {
 	if err != nil {
 		return state, err
 	}
+	original := state
 	if state.ArchivedAt != nil {
 		return state, app.ErrorWithHint(app.CategoryValidation, "task_archived", "task is archived", "restore task before selecting it", nil)
 	}
 	if state.Stage != app.StageDone && strings.TrimSpace(sessionID) != "" {
 		state.LastSessionID = strings.TrimSpace(sessionID)
 	}
-	return state, m.saveSelectedCurrent(state)
+	return state, m.saveSelectedCurrent(state, original)
 }
 
 func (m *Manager) ClearCurrentFocus() error {
@@ -173,35 +179,59 @@ func (m *Manager) ClearCurrentFocus() error {
 	if err != nil {
 		return err
 	}
-	if err := storage.EnsureNoSymlinkParents(currentPath); err != nil {
-		return app.NewError(app.CategoryStorage, "task_clear_focus", err.Error(), err)
-	}
-	if err := storage.RejectSymlinkTarget(currentPath); err != nil {
-		return app.NewError(app.CategoryStorage, "task_clear_focus", err.Error(), err)
-	}
-	if err := os.Remove(currentPath); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return app.NewError(app.CategoryStorage, "task_clear_focus", err.Error(), err)
-	}
-	return nil
+	return storage.WithFileLock(currentPath, true, func() error {
+		if current, currentErr := m.currentSnapshot(); currentErr == nil {
+			if current.State.PendingPatchSetID != "" {
+				return pendingPatchSetFocusError()
+			}
+		} else if !isMissingCurrentTaskError(currentErr) {
+			return currentErr
+		}
+		if err := storage.EnsureNoSymlinkParents(currentPath); err != nil {
+			return app.NewError(app.CategoryStorage, "task_clear_focus", err.Error(), err)
+		}
+		if err := storage.RejectSymlinkTarget(currentPath); err != nil {
+			return app.NewError(app.CategoryStorage, "task_clear_focus", err.Error(), err)
+		}
+		if err := os.Remove(currentPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return app.NewError(app.CategoryStorage, "task_clear_focus", err.Error(), err)
+		}
+		return nil
+	})
 }
 
 func (m *Manager) ArchiveTaskMetadata(id string) (app.TaskState, error) {
-	state, err := m.Get(id)
+	currentPath, err := m.currentPath()
 	if err != nil {
-		return state, err
+		return app.TaskState{}, err
 	}
-	now := time.Now().UTC()
-	state.ArchivedAt = &now
-	state.UpdatedAt = now
-	if err := m.saveTaskSnapshot(state); err != nil {
-		return state, err
-	}
-	if current, err := m.Current(); err == nil && current.ID == state.ID {
-		if err := m.ClearCurrentFocus(); err != nil {
-			return state, err
+	var state app.TaskState
+	err = storage.WithFileLock(currentPath, true, func() error {
+		var loadErr error
+		state, loadErr = m.Get(id)
+		if loadErr != nil {
+			return loadErr
 		}
-	}
-	return state, nil
+		if state.PendingPatchSetID != "" {
+			return pendingPatchSetFocusError()
+		}
+		now := time.Now().UTC()
+		state.ArchivedAt = &now
+		state.UpdatedAt = now
+		if saveErr := m.saveTaskSnapshot(state); saveErr != nil {
+			return saveErr
+		}
+		current, currentErr := m.currentSnapshot()
+		if currentErr == nil && current.State.ID == state.ID {
+			if removeErr := os.Remove(currentPath); removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
+				return app.NewError(app.CategoryStorage, "task_clear_focus", removeErr.Error(), removeErr)
+			}
+		} else if currentErr != nil && !isMissingCurrentTaskError(currentErr) {
+			return currentErr
+		}
+		return nil
+	})
+	return state, err
 }
 
 func (m *Manager) RestoreArchivedTask(id, sessionID string) (app.TaskState, error) {
@@ -212,15 +242,13 @@ func (m *Manager) RestoreArchivedTask(id, sessionID string) (app.TaskState, erro
 	if state.ArchivedAt == nil {
 		return state, app.NewError(app.CategoryValidation, "task_not_archived", "task is not archived", nil)
 	}
+	original := state
 	state.ArchivedAt = nil
 	if state.Stage != app.StageDone && strings.TrimSpace(sessionID) != "" {
 		state.LastSessionID = strings.TrimSpace(sessionID)
 	}
 	state.UpdatedAt = time.Now().UTC()
-	if err := m.saveTaskSnapshot(state); err != nil {
-		return state, err
-	}
-	return state, m.saveSelectedCurrent(state)
+	return state, m.saveSelectedCurrent(state, original)
 }
 
 func (m *Manager) currentSnapshot() (currentSnapshot, error) {
@@ -581,6 +609,84 @@ func (m *Manager) SetExecutionProgress(currentStep, nextStep string, completed [
 	})
 }
 
+// SetPendingPatchSet pauses execution at a concrete, user-reviewable workspace
+// change. The patch itself lives in the separate patchset store.
+func (m *Manager) SetPendingPatchSet(id string) (app.TaskState, error) {
+	if err := storage.ValidateID(id); err != nil {
+		return app.TaskState{}, app.NewError(app.CategoryValidation, "unsafe_patchset_id", "unsafe patchset id", err)
+	}
+	return m.mutateActive(func(state *app.TaskState) error {
+		if state.Stage != app.StageExecution {
+			return app.NewError(app.CategoryValidation, "patchset_outside_execution", "patchset may be proposed only during execution", nil)
+		}
+		if state.PendingPatchSetID != "" && state.PendingPatchSetID != id {
+			return app.NewError(app.CategoryValidation, "patchset_already_pending", "another patchset is already pending", nil)
+		}
+		state.PendingPatchSetID = id
+		state.ExpectedAction = app.ExpectedUserConfirmation
+		return nil
+	})
+}
+
+// AcceptPendingPatchSet atomically records a workspace mutation and releases
+// execution for the next model turn. Staging alone never calls this method.
+func (m *Manager) AcceptPendingPatchSet(id, summary string, trustedEvidence []string) (app.TaskState, error) {
+	if err := storage.ValidateID(id); err != nil {
+		return app.TaskState{}, app.NewError(app.CategoryValidation, "unsafe_patchset_id", "unsafe patchset id", err)
+	}
+	if validation.HasSecret(summary) || hasSecretIn(trustedEvidence) {
+		return app.TaskState{}, app.NewError(app.CategoryValidation, "secret_blocked", "secret-like task content cannot be saved", nil)
+	}
+	return m.mutateActive(func(state *app.TaskState) error {
+		if state.Stage != app.StageExecution {
+			return app.NewError(app.CategoryValidation, "patchset_outside_execution", "patchset may be accepted only during execution", nil)
+		}
+		if state.PendingPatchSetID != id {
+			return app.NewError(app.CategoryValidation, "patchset_not_pending", "patchset is not pending for current task", nil)
+		}
+		state.PendingPatchSetID = ""
+		state.ExpectedAction = app.ExpectedLLMResponse
+		state.LastAcceptedExecutionID = app.NewID("exec")
+		state.ValidationStatus = ""
+		state.ValidationEvidence = trimNonEmpty(trustedEvidence)
+		for _, ref := range state.ValidationEvidence {
+			if !containsString(state.AppliedPatchEvidence, ref) {
+				state.AppliedPatchEvidence = append(state.AppliedPatchEvidence, ref)
+			}
+		}
+		markCurrentMicrotask(state, "accepted_execution", summary, trustedEvidence)
+		if strings.TrimSpace(summary) != "" {
+			state.Decisions = append(state.Decisions, "accepted_execution: "+strings.TrimSpace(summary))
+		}
+		return nil
+	})
+}
+
+func (m *Manager) ClearPendingPatchSet(id string) (app.TaskState, error) {
+	return m.ClearPendingPatchSetWithReason(id, "")
+}
+
+// ClearPendingPatchSetWithReason resolves a terminal rejected/failed PatchSet
+// while preserving a user-visible task decision for restart recovery.
+func (m *Manager) ClearPendingPatchSetWithReason(id, summary string) (app.TaskState, error) {
+	if validation.HasSecret(summary) {
+		return app.TaskState{}, app.NewError(app.CategoryValidation, "secret_blocked", "secret-like task content cannot be saved", nil)
+	}
+	return m.mutateActive(func(state *app.TaskState) error {
+		if id != "" && state.PendingPatchSetID != id {
+			return app.NewError(app.CategoryValidation, "patchset_not_pending", "patchset is not pending for current task", nil)
+		}
+		state.PendingPatchSetID = ""
+		if state.ExpectedAction == app.ExpectedUserConfirmation {
+			state.ExpectedAction = app.ExpectedUserInput
+		}
+		if summary = strings.TrimSpace(summary); summary != "" {
+			state.Decisions = append(state.Decisions, summary)
+		}
+		return nil
+	})
+}
+
 func (m *Manager) SetLastSessionID(sessionID string) (app.TaskState, error) {
 	if strings.TrimSpace(sessionID) == "" {
 		return app.TaskState{}, app.NewError(app.CategoryValidation, "missing_session", "session id is required", nil)
@@ -868,8 +974,13 @@ func (m *Manager) saveBothIfUnchanged(state app.TaskState, expected *currentSnap
 			if err := m.ensureCurrentUnchanged(*expected); err != nil {
 				return err
 			}
-		} else if current, err := m.currentSnapshot(); err == nil && current.State.Stage != app.StageDone && current.State.Status != app.TaskStatusPaused && current.State.ID != state.ID {
-			return app.NewError(app.CategoryValidation, "task_already_exists", "a current task already exists; finish or archive it before starting a new one", nil)
+		} else if current, err := m.currentSnapshot(); err == nil && current.State.ID != state.ID {
+			if current.State.PendingPatchSetID != "" {
+				return pendingPatchSetFocusError()
+			}
+			if current.State.Stage != app.StageDone && current.State.Status != app.TaskStatusPaused {
+				return app.NewError(app.CategoryValidation, "task_already_exists", "a current task already exists; finish or archive it before starting a new one", nil)
+			}
 		} else if err != nil {
 			appErr := app.AsError(err)
 			if appErr.Category != app.CategoryValidation || appErr.Code != "missing_current_task" {
@@ -904,21 +1015,60 @@ func (m *Manager) saveTaskSnapshot(state app.TaskState) error {
 	return nil
 }
 
-func (m *Manager) saveSelectedCurrent(state app.TaskState) error {
+func (m *Manager) saveSelectedCurrent(state, expected app.TaskState) error {
 	if err := ValidateState(state); err != nil {
 		return err
+	}
+	expectedHash, err := hashTaskState(expected)
+	if err != nil {
+		return app.NewError(app.CategoryStorage, "task_hash", err.Error(), err)
 	}
 	currentPath, err := m.currentPath()
 	if err != nil {
 		return err
 	}
-	if err := storage.EnsureDir(filepath.Dir(currentPath)); err != nil {
-		return app.NewError(app.CategoryStorage, "task_dir", err.Error(), err)
+	return storage.WithFileLock(currentPath, true, func() error {
+		if current, currentErr := m.currentSnapshot(); currentErr == nil {
+			if current.State.ID != state.ID && current.State.PendingPatchSetID != "" {
+				return pendingPatchSetFocusError()
+			}
+		} else if !isMissingCurrentTaskError(currentErr) {
+			return currentErr
+		}
+		latest, loadErr := m.Get(state.ID)
+		if loadErr != nil {
+			return loadErr
+		}
+		latestHash, hashErr := hashTaskState(latest)
+		if hashErr != nil {
+			return app.NewError(app.CategoryStorage, "task_hash", hashErr.Error(), hashErr)
+		}
+		if latestHash != expectedHash {
+			return app.NewError(app.CategoryStorage, "task_lost_update", "task changed during focus update", nil)
+		}
+		if err := storage.EnsureDir(filepath.Dir(currentPath)); err != nil {
+			return app.NewError(app.CategoryStorage, "task_dir", err.Error(), err)
+		}
+		if err := m.saveTaskSnapshot(state); err != nil {
+			return err
+		}
+		if err := storage.AtomicWriteJSON(currentPath, state); err != nil {
+			return app.NewError(app.CategoryStorage, "task_write", err.Error(), err)
+		}
+		return nil
+	})
+}
+
+func pendingPatchSetFocusError() error {
+	return app.NewError(app.CategoryValidation, "patchset_pending", "apply or reject the pending workspace patch before changing task focus", nil)
+}
+
+func isMissingCurrentTaskError(err error) bool {
+	if err == nil {
+		return false
 	}
-	if err := storage.AtomicWriteJSON(currentPath, state); err != nil {
-		return app.NewError(app.CategoryStorage, "task_write", err.Error(), err)
-	}
-	return m.saveTaskSnapshot(state)
+	appErr := app.AsError(err)
+	return appErr.Category == app.CategoryValidation && appErr.Code == "missing_current_task"
 }
 
 func (m *Manager) ensureCurrentUnchanged(expected currentSnapshot) error {

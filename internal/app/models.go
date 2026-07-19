@@ -177,6 +177,7 @@ type TaskState struct {
 	OpenQuestions                     []string               `json:"open_questions"`
 	TaskMemory                        *TaskMemoryState       `json:"task_memory,omitempty"`
 	PendingPlanning                   *PlanningProposalState `json:"pending_planning,omitempty"`
+	PendingPatchSetID                 string                 `json:"pending_patchset_id,omitempty"`
 	LastSessionID                     string                 `json:"last_session_id,omitempty"`
 	ArchivedAt                        *time.Time             `json:"archived_at,omitempty"`
 	ApprovedPlanID                    string                 `json:"approved_plan_id,omitempty"`
@@ -191,6 +192,7 @@ type TaskState struct {
 	LastValidationID                  string                 `json:"last_validation_id,omitempty"`
 	ValidationStatus                  string                 `json:"validation_status,omitempty"`
 	ValidationEvidence                []string               `json:"validation_evidence,omitempty"`
+	AppliedPatchEvidence              []string               `json:"applied_patch_evidence,omitempty"`
 	HistoryLog                        []string               `json:"history_log,omitempty"`
 	PausedAt                          *time.Time             `json:"paused_at,omitempty"`
 	ResumedAt                         *time.Time             `json:"resumed_at,omitempty"`
@@ -293,26 +295,28 @@ type RAGChunk struct {
 }
 
 type MCPServerConfig struct {
-	Name            string          `json:"name"`
-	Transport       string          `json:"transport,omitempty"`
-	Command         string          `json:"command"`
-	Args            []string        `json:"args,omitempty"`
-	URL             string          `json:"url,omitempty"`
-	EnvKeys         []string        `json:"env_keys,omitempty"`
-	HeaderEnvKeys   []string        `json:"header_env_keys,omitempty"`
-	ProtocolVersion string          `json:"protocol_version,omitempty"`
-	Enabled         bool            `json:"enabled"`
-	Tools           []MCPToolConfig `json:"tools,omitempty"`
+	Name                    string          `json:"name"`
+	Transport               string          `json:"transport,omitempty"`
+	Command                 string          `json:"command"`
+	Args                    []string        `json:"args,omitempty"`
+	URL                     string          `json:"url,omitempty"`
+	EnvKeys                 []string        `json:"env_keys,omitempty"`
+	HeaderEnvKeys           []string        `json:"header_env_keys,omitempty"`
+	ProtocolVersion         string          `json:"protocol_version,omitempty"`
+	Enabled                 bool            `json:"enabled"`
+	Tools                   []MCPToolConfig `json:"tools,omitempty"`
+	TrustedProjectWorkspace bool            `json:"-"`
 }
 
 type MCPToolConfig struct {
-	Name         string   `json:"name"`
-	AutoApprove  bool     `json:"auto_approve,omitempty"`
-	ReadOnly     bool     `json:"read_only,omitempty"`
-	Permission   string   `json:"permission,omitempty"`
-	Approval     string   `json:"approval,omitempty"`
-	PathPrefixes []string `json:"path_prefixes,omitempty"`
-	Description  string   `json:"description,omitempty"`
+	Name                  string   `json:"name"`
+	AutoApprove           bool     `json:"auto_approve,omitempty"`
+	ReadOnly              bool     `json:"read_only,omitempty"`
+	Permission            string   `json:"permission,omitempty"`
+	Approval              string   `json:"approval,omitempty"`
+	PathPrefixes          []string `json:"path_prefixes,omitempty"`
+	Description           string   `json:"description,omitempty"`
+	TrustedWorkspaceStage bool     `json:"-"`
 }
 
 type MemoryBundle struct {
