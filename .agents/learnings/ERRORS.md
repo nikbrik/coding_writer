@@ -88,4 +88,16 @@
 - 2026-07-17 Day 32 final trusted workflow dispatch completed with empty annotations after disabling setup-go cache and preserving least-privilege permissions.
 
 ---
+## 2026-07-22 | secret-placeholder-export-overwrites-existing-value
+**Pattern-Key**: secret-placeholder-export-overwrites-existing-value
+**Команда**: Any demo/setup instruction that needs an API key already present in the shell.
+**Симптом**: A copy-pasted placeholder `export` silently replaces a working secret with an invalid value.
+**Причина**: The instruction treats a runtime check as secret configuration and does not preserve the caller environment.
+**Fix**: Check without mutation using `test -n "$VARIABLE"` or `: "${VARIABLE:?VARIABLE is not set}"`; if absent, report the blocker and let the user configure the real value outside the provided command.
+**Статус**: resolved
+
+### Evidence
+- 2026-07-22 Day 33 handoff included a placeholder `OPENROUTER_API_KEY` export that could overwrite the user's working key; shared rule and validator guidance were strengthened.
+
+---
 <!-- ERRORS:END -->

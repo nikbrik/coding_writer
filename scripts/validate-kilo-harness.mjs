@@ -269,7 +269,7 @@ function validateNoOpenRouterPlaceholderExports() {
     const lines = text.split("\n");
     lines.forEach((line, index) => {
       if (forbidden.some((pattern) => pattern.test(line))) {
-        fail(`${file}:${index + 1}: do not document placeholder OPENROUTER_API_KEY exports; require an already-set key and use test -n "$OPENROUTER_API_KEY" instead`);
+        fail(`${file}:${index + 1}: do not document placeholder OPENROUTER_API_KEY exports; preserve any existing value and use test -n "$OPENROUTER_API_KEY" or : "\${OPENROUTER_API_KEY:?OPENROUTER_API_KEY is not set}" instead`);
       }
     });
   }

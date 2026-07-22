@@ -112,4 +112,10 @@
 **Reason**: Captured trusted workflow bootstrap, RAG location validation, and least-privilege setup-go cache lessons from real GitHub/TUI acceptance.
 
 ---
+## 2026-07-22 | preserve existing environment secrets
+**Applied**: RULE-001, ERROR-001, VALIDATOR-001
+**Files**: .agents/rules/always.md, .agents/learnings/ERRORS.md, scripts/validate-kilo-harness.mjs
+**Reason**: A placeholder secret export could overwrite a valid shell value; demos now require non-mutating checks and inherited environment.
+
+---
 <!-- HARNESS-CHANGELOG:END -->

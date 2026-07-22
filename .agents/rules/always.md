@@ -16,6 +16,13 @@ Load these canonical shared rule files before work:
 
 - Canonical validation policy lives in `.agents/rules/validation.md`.
 
+## Secrets and Environment
+
+- Never give a command that overwrites an environment secret which may already be set, especially `OPENROUTER_API_KEY`. A placeholder `export` is prohibited.
+- To check a required secret without mutation, use `test -n "$VARIABLE"` or `: "${VARIABLE:?VARIABLE is not set}"`.
+- If a required secret is absent, report the blocker and ask the user to configure its real value themselves. Do not print a replacement `export VARIABLE='...'` command, even as an example.
+- For demos, inherit an already-set process environment; never blank, replace, echo, log, or commit secret values.
+
 ## User-Facing Surface
 
 - User-facing functionality and homework demos default to the real `cw` TUI. Do not substitute `cw chat --once`, `cw mcp ...`, direct storage edits, smoke scripts, or other CLI-only paths as acceptance proof unless the user explicitly asks for CLI/debug/smoke.
