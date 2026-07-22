@@ -9,3 +9,8 @@
 - When adding or changing validators, tests must include paraphrases that do not share obvious trigger words with the original case.
 - When the user asks for a real/live/manual user scenario, use the provider and model documented by that scenario. Do not substitute fake provider, CI smoke, or another live model unless the user explicitly approves the substitution. Report provider, model, storage/evidence path, and final state in the result.
 - Do not select verification commands by keyword, language, framework, or path heuristics. Never implement rules like `Go package path -> go test`. Verification execution must use an exact approved command or a structured verification planner/referee result, then pass local argv-only parsing, allowlist, path safety, timeout/output caps, and trusted evidence storage.
+
+## Filesystem Mutation Trust Boundary
+
+- Before declaring agent-driven filesystem mutation work complete, require application-owned typed provenance for mutation and staging capabilities; never trust human-readable descriptions or a tool-name/regex shape as authority.
+- Run adversarial tests for direct-write bypasses across detached and current task contexts; exact path and root-ancestor containment; symlink, hardlink, inode, and mode replacement; concurrent task/view state; and crash recovery or rollback. The latest review must have no unresolved findings.

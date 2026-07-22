@@ -11,14 +11,17 @@ import (
 
 // ParsedResponse holds a structured candidate without mutating task state.
 type ParsedResponse struct {
-	Stage           app.TaskStage
-	ActionKind      ActionKind
-	Raw             string
-	TrustedEvidence []string
-	Planning        *PlanningOutput
-	Execution       *ExecutionOutput
-	Validation      *ValidationOutput
-	Done            *DoneOutput
+	Stage                   app.TaskStage
+	ActionKind              ActionKind
+	Raw                     string
+	TrustedEvidence         []string
+	StagedArtifacts         []string
+	AppliedArtifacts        []string
+	WorkspaceStageAvailable bool
+	Planning                *PlanningOutput
+	Execution               *ExecutionOutput
+	Validation              *ValidationOutput
+	Done                    *DoneOutput
 }
 
 // Parse converts raw provider output into a structured candidate.

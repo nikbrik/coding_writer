@@ -414,3 +414,147 @@ func TestCurrentRejectsInvalidPersistedState(t *testing.T) {
 		t.Fatalf("want invalid_task_state for paused done, got %v", err)
 	}
 }
+
+func TestValidateStateBindsPendingPatchSetToExecutionConfirmation(t *testing.T) {
+	base := app.TaskState{ID: "task_test", Title: "test", Stage: app.StageExecution, Status: app.TaskStatusActive, ExpectedAction: app.ExpectedUserConfirmation, PendingPatchSetID: "patch_test"}
+	if err := ValidateState(base); err != nil {
+		t.Fatal(err)
+	}
+	badAction := base
+	badAction.ExpectedAction = app.ExpectedLLMResponse
+	if err := ValidateState(badAction); err == nil {
+		t.Fatal("pending patchset accepted without user confirmation")
+	}
+	badStage := base
+	badStage.Stage = app.StageValidation
+	if err := ValidateState(badStage); err == nil {
+		t.Fatal("pending patchset accepted outside execution")
+	}
+	badID := base
+	badID.PendingPatchSetID = "../patch"
+	if err := ValidateState(badID); err == nil {
+		t.Fatal("unsafe pending patchset id accepted")
+	}
+}
+
+func TestAcceptPendingPatchSetFinalizesExecutionAtomically(t *testing.T) {
+	mgr := NewManager(t.TempDir())
+	if _, err := mgr.Start("update docs"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mgr.SetPlanningOutput("update", []string{"docs updated"}, []string{"edit docs"}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mgr.RecordPlanningApproval("approved", "test", 1, "approved"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mgr.ApproveCurrentPlanning(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mgr.SetPendingPatchSet("patch_test"); err != nil {
+		t.Fatal(err)
+	}
+	state, err := mgr.AcceptPendingPatchSet("patch_test", "workspace patch applied", []string{"app:evidence:v2:evidence_test"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if state.PendingPatchSetID != "" || state.ExpectedAction != app.ExpectedLLMResponse || state.CurrentStep != "edit docs" || state.LastAcceptedExecutionID == "" || len(state.ValidationEvidence) != 1 {
+		t.Fatalf("bad applied state: %+v", state)
+	}
+	if len(state.AppliedPatchEvidence) != 1 || state.AppliedPatchEvidence[0] != "app:evidence:v2:evidence_test" {
+		t.Fatalf("first applied patch evidence missing: %+v", state.AppliedPatchEvidence)
+	}
+	if _, err := mgr.SetPendingPatchSet("patch_second"); err != nil {
+		t.Fatal(err)
+	}
+	state, err = mgr.AcceptPendingPatchSet("patch_second", "second workspace patch applied", []string{"app:evidence:v2:evidence_second"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(state.ValidationEvidence) != 1 || state.ValidationEvidence[0] != "app:evidence:v2:evidence_second" || len(state.AppliedPatchEvidence) != 2 {
+		t.Fatalf("applied patch evidence was overwritten: %+v", state)
+	}
+}
+
+func TestPendingPatchSetBlocksTaskFocusLoss(t *testing.T) {
+	mgr := NewManager(t.TempDir())
+	first, err := mgr.Start("first")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mgr.Move(app.StageExecution); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mgr.SetPendingPatchSet("patch_test"); err != nil {
+		t.Fatal(err)
+	}
+	if err := mgr.ClearCurrentFocus(); err == nil || app.AsError(err).Code != "patchset_pending" {
+		t.Fatalf("pending patch focus cleared: %v", err)
+	}
+	if _, err := mgr.ArchiveTaskMetadata(first.ID); err == nil || app.AsError(err).Code != "patchset_pending" {
+		t.Fatalf("pending patch task archived: %v", err)
+	}
+	current, err := mgr.Current()
+	if err != nil || current.ID != first.ID || current.PendingPatchSetID != "patch_test" {
+		t.Fatalf("pending task focus changed: %+v err=%v", current, err)
+	}
+}
+
+func TestPausedPendingPatchSetBlocksStartingReplacementTask(t *testing.T) {
+	mgr := NewManager(t.TempDir())
+	first, err := mgr.Start("first")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mgr.Move(app.StageExecution); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mgr.SetPendingPatchSet("patch_test"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mgr.Pause(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mgr.Start("replacement"); err == nil || app.AsError(err).Code != "patchset_pending" {
+		t.Fatalf("paused pending task was replaced: %v", err)
+	}
+	current, err := mgr.Current()
+	if err != nil || current.ID != first.ID || current.PendingPatchSetID != "patch_test" || current.Status != app.TaskStatusPaused {
+		t.Fatalf("pending task focus changed: %+v err=%v", current, err)
+	}
+}
+
+func TestPendingPatchSetBlocksRestoringTaskOverCurrentFocus(t *testing.T) {
+	mgr := NewManager(t.TempDir())
+	archived, err := mgr.Start("archived")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mgr.Pause(); err != nil {
+		t.Fatal(err)
+	}
+	current, err := mgr.Start("current")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mgr.ArchiveTaskMetadata(archived.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mgr.Move(app.StageExecution); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mgr.SetPendingPatchSet("patch_current"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mgr.RestoreArchivedTask(archived.ID, "session_restore"); err == nil || app.AsError(err).Code != "patchset_pending" {
+		t.Fatalf("archived task replaced pending current focus: %v", err)
+	}
+	gotCurrent, err := mgr.Current()
+	if err != nil || gotCurrent.ID != current.ID || gotCurrent.PendingPatchSetID != "patch_current" {
+		t.Fatalf("pending current task changed: %+v err=%v", gotCurrent, err)
+	}
+	gotArchived, err := mgr.Get(archived.ID)
+	if err != nil || gotArchived.ArchivedAt == nil {
+		t.Fatalf("blocked restore mutated archived task: %+v err=%v", gotArchived, err)
+	}
+}

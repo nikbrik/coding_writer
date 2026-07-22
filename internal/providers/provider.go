@@ -216,9 +216,32 @@ type CompletionResponse struct {
 }
 
 type ToolDefinition struct {
-	Type     string       `json:"type"`
-	Function ToolFunction `json:"function"`
+	Type       string         `json:"type"`
+	Function   ToolFunction   `json:"function"`
+	Permission ToolPermission `json:"-"`
+	Trust      ToolTrust      `json:"-"`
 }
+
+// ToolPermission is application-owned metadata. It is intentionally excluded
+// from provider payloads and lets the process controller enforce side-effect
+// policy without parsing human-readable tool descriptions.
+type ToolPermission string
+
+const (
+	ToolPermissionUnknown ToolPermission = ""
+	ToolPermissionRead    ToolPermission = "read"
+	ToolPermissionBrowser ToolPermission = "browser"
+	ToolPermissionWrite   ToolPermission = "write"
+)
+
+// ToolTrust is application-owned provenance. It is never sent to providers;
+// only trusted runtime wiring can assign it.
+type ToolTrust string
+
+const (
+	ToolTrustUnknown        ToolTrust = ""
+	ToolTrustWorkspaceStage ToolTrust = "workspace_stage"
+)
 
 type ToolFunction struct {
 	Name        string `json:"name"`

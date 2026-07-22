@@ -76,5 +76,13 @@ func ValidateState(state app.TaskState) error {
 	if state.Stage == app.StageExecution && strings.TrimSpace(state.ValidationStatus) != "" && strings.TrimSpace(state.ValidationStatus) != "needs_execution_fixes" {
 		return app.NewError(app.CategoryValidation, "invalid_task_state", "execution task has invalid validation status", nil)
 	}
+	if state.PendingPatchSetID != "" {
+		if err := storage.ValidateID(state.PendingPatchSetID); err != nil {
+			return app.NewError(app.CategoryValidation, "invalid_task_state", "pending patchset id is invalid", err)
+		}
+		if state.Stage != app.StageExecution || state.ExpectedAction != app.ExpectedUserConfirmation {
+			return app.NewError(app.CategoryValidation, "invalid_task_state", "pending patchset requires execution user confirmation", nil)
+		}
+	}
 	return nil
 }

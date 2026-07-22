@@ -33,7 +33,7 @@ func TestRetryCorrectionPrompt(t *testing.T) {
 
 func TestRetryCorrectionPromptForPrematureValidation(t *testing.T) {
 	prompt := NewRetryController().CorrectionPrompt([]string{"ready_for_validation requires changed artifacts and verification evidence"})
-	if !strings.Contains(prompt, "do not use next_signal=ready_for_validation") || !strings.Contains(prompt, "fenced code block") {
+	if !strings.Contains(prompt, "do not use next_signal=ready_for_validation") || !strings.Contains(prompt, "stage_file_change") || !strings.Contains(prompt, "explicit TUI Apply") {
 		t.Fatalf("missing premature validation correction: %s", prompt)
 	}
 }

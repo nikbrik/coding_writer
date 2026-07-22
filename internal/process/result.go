@@ -11,4 +11,9 @@ type ExchangeResult struct {
 	Proposal       *app.MemoryProposal
 	Transition     *TransitionResult
 	Warnings       []string
+	StagedChanges  []StagedFileChange
 }
+
+// StagedFileChange is an accepted, non-mutating proposal returned by the
+// dedicated project MCP tool. The CLI turns the complete set into one PatchSet.
+type StagedFileChange struct{ Path, Content, IfSHA256 string }

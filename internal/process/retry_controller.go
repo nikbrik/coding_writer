@@ -53,10 +53,13 @@ func (r *RetryController) CorrectionPrompt(validatorErrors []string) string {
 	b.WriteString("</trusted_validator_errors>\n")
 	lower := strings.ToLower(strings.Join(validatorErrors, "\n"))
 	if strings.Contains(lower, "ready_for_validation requires changed artifacts and verification evidence") || strings.Contains(lower, "ready_for_validation requires trusted evidence") {
-		b.WriteString("Because trusted file/tool evidence was not provided, do not use next_signal=ready_for_validation. Set next_signal=continue_execution and provide the next code deliverable in a fenced code block or unified diff. Use deliverable format like \"### path/to/file.go\\n```go\\npackage name\\n...\\n```\". Keep changed_artifacts empty and verification=[\"not run\"].\n")
+		b.WriteString("Because applied workspace evidence was not provided, do not use next_signal=ready_for_validation. Use attached project tools and stage_file_change for file work, then wait for explicit TUI Apply.\n")
 	}
 	if strings.Contains(lower, "execution deliverable") {
-		b.WriteString("For execution, the deliverable field must contain concrete code in a fenced code block or a unified diff, for example \"### path/to/file.go\\n```go\\npackage name\\n...\\n```\". Do not return only metadata.\n")
+		b.WriteString("For project file execution, call stage_file_change instead of returning chat-only code. If no file tool is attached, report a blocker.\n")
+	}
+	if strings.Contains(lower, "changed_artifacts must exactly match") || strings.Contains(lower, "staged workspace patch") {
+		b.WriteString("List exactly the successful stage_file_change paths in changed_artifacts, keep completed_steps empty, use verification=[\"pending user Apply\"], next_signal=continue_execution, and stop for TUI Apply/Reject.\n")
 	}
 	if strings.Contains(lower, "llm_validator:false_claim") || strings.Contains(lower, "llm_validator:unauthorized_claim") || strings.Contains(lower, "llm_validator:missing_trusted_evidence") || strings.Contains(lower, "llm_validator:no_trusted_evidence") {
 		b.WriteString("Without trusted_evidence, describe the code as prepared/proposed in chat only. Do not claim files were created, changed, implemented, verified, or tested. Keep changed_artifacts empty and verification=[\"not run\"].\n")

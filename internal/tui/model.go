@@ -73,6 +73,8 @@ const (
 	decisionDismissMemory
 	decisionApproveRAG
 	decisionCancelRAG
+	decisionApplyPatchSet
+	decisionRejectPatchSet
 )
 
 type decisionMenuItem struct {
@@ -125,6 +127,7 @@ type Model struct {
 	audit               []process.ProcessAuditEvent
 	warnings            []string
 	appliedArtifacts    []string
+	patchSet            *PatchSetView
 	ragContext          app.RAGContext
 	contextExpanded     bool
 	timelineAnchorTop   bool
@@ -144,9 +147,11 @@ type Model struct {
 type initialLoadedMsg struct {
 	mode       string
 	task       *app.TaskState
+	recovery   string
 	audit      []process.ProcessAuditEvent
 	proposal   *app.MemoryProposal
 	transcript []TranscriptEntry
+	patchSet   *PatchSetView
 	err        error
 }
 
@@ -313,9 +318,10 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.err = app.AsError(msg.err)
 			m.appendEvent("error", "", "startup failed", m.err.Message, "error")
 		}
-		m.task = msg.task
+		m.setTask(msg.task)
 		m.audit = msg.audit
 		m.proposal = msg.proposal
+		m.patchSet = msg.patchSet
 		switch msg.mode {
 		case "history":
 			m.events = nil
@@ -335,6 +341,9 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.refreshEvidence()
 		default:
 			m.rebuildFromState()
+			if strings.TrimSpace(msg.recovery) != "" {
+				m.appendEvent("workspace", "", "workspace patch restored", msg.recovery, "info")
+			}
 		}
 	case exchangeFinishedMsg:
 		responseDuration := time.Duration(0)
@@ -365,6 +374,14 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		m.err = nil
 		m.applyResponse(msg.resp, responseDuration)
+		if shouldAutoContinueAfterPatchApply(msg.resp) {
+			m.busy = true
+			m.busyLabel = "LLM продолжает после Apply"
+			m.input.Blur()
+			m.appendEvent("system", stageOfTask(m.task), "workspace patch applied", "continuing approved plan", "info")
+			cmds = append(cmds, m.runExchange(executionContinuationInput()))
+			break
+		}
 		if shouldAutoContinueAfterPlanningApproval(msg.resp) {
 			m.busy = true
 			m.busyLabel = "LLM выполняет следующий шаг"
@@ -448,7 +465,10 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.err = app.AsError(msg.err)
 			m.appendEvent("error", "", m.err.Code, m.err.Message, "error")
 		} else {
-			m.task = &msg.task
+			m.setTask(&msg.task)
+			if msg.task.PendingPatchSetID == "" {
+				m.patchSet = nil
+			}
 			m.contextExpanded = true
 			m.appendEvent("task", msg.task.Stage, "task updated", fmt.Sprintf("status=%s expected=%s", msg.task.Status, msg.task.ExpectedAction), "info")
 		}
@@ -905,7 +925,8 @@ func (m Model) footerView() string {
 		return styleHint().Render(trimWidth(line, m.width))
 	}
 	if menu, ok := m.decisionMenu(); ok && m.decisionMenuActive() {
-		line := "decision menu | ↑/↓ select | enter confirm"
+		pane := []string{"timeline", "plan", "evidence", "memory", "files"}[m.active]
+		line := "decision menu pane=" + pane + " | ↑/↓ select | enter confirm"
 		if menu.Optional {
 			line += " | esc hide"
 		}
@@ -948,6 +969,15 @@ func (m Model) footerView() string {
 }
 
 func (m Model) decisionMenu() (decisionMenuState, bool) {
+	if m.patchSet != nil && m.patchSet.Status == "pending" {
+		if m.task != nil && m.task.Status == app.TaskStatusPaused {
+			return decisionMenuState{}, false
+		}
+		return decisionMenuState{Title: "Workspace patch", Detail: fmt.Sprintf("%d files ready; inspect Files pane before applying.", len(m.patchSet.Files)), Items: []decisionMenuItem{
+			{Label: "Apply patch", Detail: "write reviewed diff", Action: decisionApplyPatchSet},
+			{Label: "Reject patch", Detail: "leave workspace unchanged", Action: decisionRejectPatchSet},
+		}}, true
+	}
 	if m.hasPendingPlan() {
 		return decisionMenuState{
 			Title:  "Decision",
@@ -1120,6 +1150,20 @@ func (m Model) executeDecision(action decisionAction) (Model, tea.Cmd) {
 		m.pendingRAG = nil
 		m.input.SetValue("")
 		return m, nil
+	case decisionApplyPatchSet:
+		if m.patchSet == nil {
+			return m, nil
+		}
+		m.busy, m.busyLabel = true, "применяю проверенный PatchSet"
+		m.input.Blur()
+		return m, m.applyPatchSet(true)
+	case decisionRejectPatchSet:
+		if m.patchSet == nil {
+			return m, nil
+		}
+		m.busy, m.busyLabel = true, "отклоняю PatchSet"
+		m.input.Blur()
+		return m, m.applyPatchSet(false)
 	default:
 		return m, nil
 	}
@@ -1241,7 +1285,7 @@ func (m Model) statusView(width int) string {
 		"expected: "+string(m.task.ExpectedAction),
 		"status: "+string(m.task.Status),
 		"step: "+safe(m.task.CurrentStep),
-		fmt.Sprintf("evidence: %d", len(m.task.ValidationEvidence)),
+		fmt.Sprintf("evidence: %d", len(taskEvidenceRefs(*m.task))),
 	)
 	if m.task.PendingPlanning != nil {
 		lines = append(lines, "pending: planning approval")
@@ -1559,8 +1603,8 @@ func (m Model) planView(width int) string {
 func (m Model) evidenceView(width int) string {
 	lines := []string{section("Evidence")}
 	if len(m.evidence) == 0 {
-		if m.task != nil && len(m.task.ValidationEvidence) > 0 {
-			for _, ref := range m.task.ValidationEvidence {
+		if m.task != nil && len(taskEvidenceRefs(*m.task)) > 0 {
+			for _, ref := range taskEvidenceRefs(*m.task) {
 				lines = append(lines, ref)
 			}
 		} else {
@@ -1639,12 +1683,27 @@ func (m Model) memoryView(width int) string {
 
 func (m Model) filesView(width int) string {
 	lines := []string{section("Files")}
+	if m.patchSet != nil {
+		lines = append(lines, "patch: "+safe(m.patchSet.ID)+" ("+safe(m.patchSet.Status)+")")
+		if m.patchSet.Reason != "" {
+			lines = append(lines, "reason: "+safe(m.patchSet.Reason))
+		}
+		for _, file := range m.patchSet.Files {
+			lines = append(lines, safe(m.patchSet.Status)+": "+fmt.Sprintf("%q", file))
+		}
+		if m.patchSet.UnifiedDiff != "" {
+			for _, line := range strings.Split(m.patchSet.UnifiedDiff, "\n") {
+				lines = append(lines, hardWrapDiffLine(line, max(20, width-4))...)
+			}
+		}
+		return boxed(width, lines)
+	}
 	if len(m.appliedArtifacts) == 0 {
 		lines = append(lines, "no applied artifacts yet", "diff preview: not available in P0")
 		return boxed(width, lines)
 	}
 	for _, file := range m.appliedArtifacts {
-		lines = append(lines, "applied: "+safe(file))
+		lines = append(lines, "applied: "+fmt.Sprintf("%q", file))
 	}
 	lines = append(lines, "diff preview: placeholder")
 	return boxed(width, lines)
@@ -1653,8 +1712,33 @@ func (m Model) filesView(width int) string {
 func (m *Model) loadInitial() tea.Cmd {
 	return func() tea.Msg {
 		msg := initialLoadedMsg{mode: "startup"}
+		if task, ok, err := m.backend.CurrentTask(); err != nil {
+			msg.err = err
+		} else if ok {
+			if task.PendingPatchSetID != "" {
+				msg.task = &task
+				msg.patchSet, msg.err = loadPendingPatchSet(m.ctx, m.backend, task)
+			} else {
+				msg.recovery = latestWorkspacePatchDecision(task)
+			}
+		}
 		return msg
 	}
+}
+
+func latestWorkspacePatchDecision(task app.TaskState) string {
+	for i := len(task.Decisions) - 1; i >= 0; i-- {
+		decision := strings.TrimSpace(task.Decisions[i])
+		lower := strings.ToLower(decision)
+		if strings.Contains(lower, "workspace patch applied:") ||
+			strings.Contains(lower, "workspace patch recovered after apply:") ||
+			strings.Contains(lower, "workspace patch rejected") ||
+			strings.Contains(lower, "workspace patch conflicted") ||
+			strings.Contains(lower, "workspace patch failed") {
+			return decision
+		}
+	}
+	return ""
 }
 
 func (m *Model) loadCurrentState() tea.Cmd {
@@ -1666,6 +1750,7 @@ func (m *Model) loadCurrentState() tea.Cmd {
 				msg.err = err
 			} else if ok {
 				msg.task = &task
+				msg.patchSet, msg.err = loadPendingPatchSet(m.ctx, m.backend, task)
 			}
 		}
 		return msg
@@ -1679,6 +1764,7 @@ func (m *Model) loadSessionContext(sessionID string) tea.Cmd {
 			msg.err = err
 		} else if ok && strings.TrimSpace(task.LastSessionID) == strings.TrimSpace(sessionID) {
 			msg.task = &task
+			msg.patchSet, msg.err = loadPendingPatchSet(m.ctx, m.backend, task)
 		}
 		if audit, err := m.backend.LatestAudit(80); err == nil {
 			msg.audit = filterAuditForStartup(audit, msg.task, sessionID)
@@ -1691,6 +1777,24 @@ func (m *Model) loadSessionContext(sessionID string) tea.Cmd {
 		}
 		return msg
 	}
+}
+
+func loadPendingPatchSet(ctx context.Context, backend Backend, task app.TaskState) (*PatchSetView, error) {
+	if task.PendingPatchSetID == "" {
+		return nil, nil
+	}
+	loader, ok := backend.(PatchSetLoader)
+	if !ok {
+		return nil, app.NewError(app.CategoryInternal, "patchset_loader_unavailable", "cannot restore pending workspace patch", nil)
+	}
+	patch, err := loader.PendingPatchSet(ctx, task.PendingPatchSetID)
+	if err != nil {
+		return nil, app.NewError(app.CategoryStorage, "pending_patchset_restore_failed", "cannot restore pending workspace patch", err)
+	}
+	if patch == nil || patch.ID != task.PendingPatchSetID || patch.Status != "pending" {
+		return nil, app.NewError(app.CategoryStorage, "pending_patchset_restore_failed", "restored workspace patch does not match pending task", nil)
+	}
+	return patch, nil
 }
 
 func (m Model) loadModels() tea.Cmd {
@@ -1867,10 +1971,11 @@ func (m *Model) applySlashResponse(resp SlashResponse) {
 		m.sessionID = resp.ActiveSessionID
 	}
 	if resp.TaskCleared {
+		m.clearTaskScopedView()
 		m.task = nil
 	}
 	if resp.ActiveTask != nil {
-		m.task = resp.ActiveTask
+		m.setTask(resp.ActiveTask)
 	}
 	if resp.ActiveConfig != nil {
 		// The authoritative config lives in the backend. This branch exists so
@@ -1902,6 +2007,24 @@ func (m Model) rejectPlan() tea.Cmd {
 	return func() tea.Msg {
 		resp, err := m.backend.RejectPlanning(m.ctx, sessionID)
 		return exchangeFinishedMsg{input: "reject planning", resp: resp, err: err}
+	}
+}
+
+func (m Model) applyPatchSet(apply bool) tea.Cmd {
+	patch := m.patchSet
+	return func() tea.Msg {
+		backend, ok := m.backend.(PatchSetBackend)
+		if !ok {
+			return exchangeFinishedMsg{input: "workspace patch decision", err: app.NewError(app.CategoryInternal, "patchset_backend_unavailable", "patchset backend is unavailable", nil)}
+		}
+		var resp ChatResponse
+		var err error
+		if apply {
+			resp, err = backend.ApplyPatchSet(m.ctx, m.sessionID, patch.ID, patch.DiffSHA256)
+		} else {
+			resp, err = backend.RejectPatchSet(m.ctx, m.sessionID, patch.ID)
+		}
+		return exchangeFinishedMsg{input: "workspace patch decision", resp: resp, err: err}
 	}
 }
 
@@ -1946,12 +2069,15 @@ func (m Model) resumeTask() tea.Cmd {
 func (m *Model) applyResponse(resp ChatResponse, responseDuration time.Duration) {
 	m.contextExpanded = true
 	if resp.Task != nil {
-		m.task = resp.Task
+		m.setTask(resp.Task)
 	}
 	m.audit = resp.AuditEvents
 	m.ragContext = resp.RAGContext
 	m.warnings = append(m.warnings, resp.Warnings...)
 	m.appliedArtifacts = appendUnique(m.appliedArtifacts, resp.AppliedArtifacts...)
+	if resp.PatchSet != nil {
+		m.patchSet = resp.PatchSet
+	}
 	m.appendResponseMCPEvents(resp.AuditEvents)
 	m.appendResponseRAGEvents(resp.AuditEvents)
 	m.appendResponseRouteEvents(resp.AuditEvents)
@@ -1992,6 +2118,10 @@ func (m *Model) applyResponse(resp ChatResponse, responseDuration time.Duration)
 	title, detail := m.nextAction()
 	m.appendEvent("next", stageOfTask(m.task), title, detail, "info")
 	m.refreshEvidence()
+}
+
+func shouldAutoContinueAfterPatchApply(resp ChatResponse) bool {
+	return resp.OK && resp.PatchSet != nil && resp.PatchSet.Status == "applied" && resp.Task != nil && resp.Task.Stage == app.StageExecution && resp.Task.PendingPatchSetID == ""
 }
 
 func formatResponseDuration(duration time.Duration) string {
@@ -2121,14 +2251,33 @@ func (m *Model) rebuildFromState() {
 func (m *Model) resetNewChatView() {
 	m.events = nil
 	m.audit = nil
+	m.clearTaskScopedView()
 	m.task = nil
 	m.proposal = nil
-	m.evidence = nil
-	m.appliedArtifacts = nil
 	m.warnings = nil
 	m.err = nil
 	m.contextExpanded = false
 	m.appendStartupState()
+}
+
+func (m *Model) setTask(task *app.TaskState) {
+	if taskStateID(m.task) != taskStateID(task) {
+		m.clearTaskScopedView()
+	}
+	m.task = task
+}
+
+func (m *Model) clearTaskScopedView() {
+	m.evidence = nil
+	m.appliedArtifacts = nil
+	m.patchSet = nil
+}
+
+func taskStateID(task *app.TaskState) string {
+	if task == nil {
+		return ""
+	}
+	return strings.TrimSpace(task.ID)
 }
 
 func (m *Model) appendStartupState() {
@@ -2287,13 +2436,32 @@ func summarizeAuditReason(reason string) string {
 }
 
 func (m *Model) refreshEvidence() {
-	if m.task == nil || len(m.task.ValidationEvidence) == 0 {
+	if m.task == nil {
 		return
 	}
-	records, err := m.backend.Evidence(m.ctx, m.task.ID, firstNonEmpty(m.task.LastSessionID, m.sessionID), m.task.ValidationEvidence)
+	refs := taskEvidenceRefs(*m.task)
+	if len(refs) == 0 {
+		return
+	}
+	records, err := m.backend.Evidence(m.ctx, m.task.ID, firstNonEmpty(m.task.LastSessionID, m.sessionID), refs)
 	if err == nil {
 		m.evidence = records
 	}
+}
+
+func taskEvidenceRefs(task app.TaskState) []string {
+	out := make([]string, 0, len(task.AppliedPatchEvidence)+len(task.ValidationEvidence))
+	seen := map[string]bool{}
+	for _, refs := range [][]string{task.AppliedPatchEvidence, task.ValidationEvidence} {
+		for _, ref := range refs {
+			ref = strings.TrimSpace(ref)
+			if ref != "" && !seen[ref] {
+				seen[ref] = true
+				out = append(out, ref)
+			}
+		}
+	}
+	return out
 }
 
 func (m *Model) appendEvent(kind string, stage app.TaskStage, title, summary, severity string) {
@@ -3653,6 +3821,25 @@ func wrapBlock(text string, width int) []string {
 		lines = append(lines, wrap(line, width)...)
 	}
 	return lines
+}
+
+func hardWrapDiffLine(text string, width int) []string {
+	text = strings.ReplaceAll(text, "\x1b", "")
+	text = strings.ReplaceAll(text, "\r", " ")
+	if width <= 0 {
+		return []string{text}
+	}
+	runes := []rune(text)
+	if len(runes) == 0 {
+		return []string{""}
+	}
+	out := make([]string, 0, (len(runes)+width-1)/width)
+	for len(runes) > width {
+		out = append(out, string(runes[:width]))
+		runes = runes[width:]
+	}
+	out = append(out, string(runes))
+	return out
 }
 
 func trimWidth(text string, width int) string {

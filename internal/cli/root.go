@@ -26,6 +26,7 @@ import (
 	"github.com/nikbrik/coding_writer/internal/invariants"
 	"github.com/nikbrik/coding_writer/internal/mcp"
 	"github.com/nikbrik/coding_writer/internal/memory"
+	"github.com/nikbrik/coding_writer/internal/patchset"
 	"github.com/nikbrik/coding_writer/internal/process"
 	"github.com/nikbrik/coding_writer/internal/profiles"
 	"github.com/nikbrik/coding_writer/internal/prompting"
@@ -35,6 +36,7 @@ import (
 	"github.com/nikbrik/coding_writer/internal/tasks"
 	"github.com/nikbrik/coding_writer/internal/tui"
 	"github.com/nikbrik/coding_writer/internal/validation"
+	"github.com/nikbrik/coding_writer/internal/workspace"
 )
 
 var (
@@ -591,6 +593,7 @@ type chatResult struct {
 	Proposal         *app.MemoryProposal         `json:"proposal,omitempty"`
 	Transition       *process.TransitionResult   `json:"transition,omitempty"`
 	AppliedArtifacts []string                    `json:"applied_artifacts,omitempty"`
+	PatchSet         *tui.PatchSetView           `json:"patch_set,omitempty"`
 	Warnings         []string                    `json:"warnings,omitempty"`
 	Task             *app.TaskState              `json:"-"`
 	AuditEvents      []process.ProcessAuditEvent `json:"-"`
@@ -770,10 +773,16 @@ func runChatExchangeLocked(ctx context.Context, rt *runtime, sessionID, input st
 	pc := rt.ensureProcessController()
 	routeWarnings := []string{}
 	route := process.TurnRoute{}
+	workspaceServer := app.MCPServerConfig{}
+	workspaceErr := errors.New("workspace MCP not initialized")
 	if !renderOnly {
 		pc = rt.attachProviderToProcess()
 		ctx = withLLMCallAudit(ctx, rt, sessionID)
 		toolCapabilities := routerToolCapabilities(rt.Config.MCPServers)
+		workspaceServer, workspaceErr = projectWorkspaceMCP()
+		if workspaceErr == nil && !projectHelp {
+			toolCapabilities = append(toolCapabilities, projectRouterToolCapabilities([]app.MCPServerConfig{workspaceServer}, workspaceServer.Name)...)
+		}
 		if projectHelp {
 			toolCapabilities = projectRouterToolCapabilities(rt.Config.MCPServers, projectMCPServer)
 		}
@@ -800,6 +809,15 @@ func runChatExchangeLocked(ctx context.Context, rt *runtime, sessionID, input st
 	effectiveIgnoreTask := ignoreCurrentTask || routed && route.Workflow == process.TurnWorkflowChat
 	if routed {
 		pc.ToolRunner = selectedToolRunner(rt, route.Tools)
+		if route.Workflow == process.TurnWorkflowTask && workspaceErr == nil {
+			workspaceTools := []string{
+				openRouterMCPToolName(workspaceServer.Name, "read_file"),
+				openRouterMCPToolName(workspaceServer.Name, "search_project"),
+				openRouterMCPToolName(workspaceServer.Name, "git_diff"),
+				openRouterMCPToolName(workspaceServer.Name, "stage_file_change"),
+			}
+			pc.ToolRunner = selectedToolRunnerWithServers(rt, append(route.Tools, workspaceTools...), append(rt.Config.MCPServers, workspaceServer))
+		}
 	}
 	var currentTask app.TaskState
 	if !effectiveIgnoreTask {
@@ -818,6 +836,8 @@ func runChatExchangeLocked(ctx context.Context, rt *runtime, sessionID, input st
 	if err != nil {
 		return chatResult{OK: false, SessionID: sessionID, Model: rt.Config.ActiveModel}, err
 	}
+	patchEvidenceRefs := taskWorkspaceEvidenceRefs(currentTask)
+	trustedEvidence = appendUniqueStrings(trustedEvidence, durableWorkspacePatchEvidence(rt.StorageDir, currentTask.ID, sessionID, patchEvidenceRefs)...)
 	ragContext := app.RAGContext{}
 	ragWarnings := []string{}
 	if !routed || route.UseRAG {
@@ -864,11 +884,36 @@ func runChatExchangeLocked(ctx context.Context, rt *runtime, sessionID, input st
 		result.Proposal = procResult.Proposal
 		result.Transition = procResult.Transition
 		result.Warnings = append(result.Warnings, procResult.Warnings...)
-	}
-	if materialized, matErr := materializeExecutionDeliverable(procResult, currentTask); matErr != nil {
-		result.Warnings = append(result.Warnings, "artifact materialization skipped: "+app.AsError(matErr).Code)
-	} else {
-		result.AppliedArtifacts = append(result.AppliedArtifacts, materialized...)
+		patchTask, patchTaskErr := rt.Tasks.Current()
+		if err == nil && len(procResult.StagedChanges) > 0 {
+			if patchTaskErr != nil || patchTask.Stage != app.StageExecution {
+				return result, app.NewError(app.CategoryValidation, "patchset_task_unavailable", "staged workspace patch requires an active execution task", patchTaskErr)
+			}
+			ws, openErr := workspace.Open(ctx, currentWorkspaceRoot())
+			if openErr != nil {
+				return result, app.NewError(app.CategoryValidation, "patchset_workspace_unavailable", "could not open workspace for staged patch", openErr)
+			}
+			changes := make([]workspace.Change, 0, len(procResult.StagedChanges))
+			for _, change := range procResult.StagedChanges {
+				changes = append(changes, workspace.Change{Path: change.Path, Content: change.Content, IfSHA256: change.IfSHA256})
+			}
+			patch, patchErr := patchset.Create(ctx, ws, sessionID, patchTask.ID, changes)
+			if patchErr != nil {
+				return result, app.NewError(app.CategoryValidation, "patchset_create_failed", "staged workspace patch was rejected", patchErr)
+			}
+			store := patchset.Store{StorageDir: rt.StorageDir}
+			if saveErr := store.Save(patch); saveErr != nil {
+				return result, app.NewError(app.CategoryStorage, "patchset_save_failed", "staged workspace patch could not be persisted", saveErr)
+			}
+			state, stateErr := rt.Tasks.SetPendingPatchSet(patch.ID)
+			if stateErr != nil {
+				_, _ = store.Reject(patch.ID)
+				return result, stateErr
+			}
+			result.Task = &state
+			result.PatchSet = patchSetView(patch)
+			result.Warnings = append(result.Warnings, "workspace patch ready for explicit Apply/Reject: "+patch.ID)
+		}
 	}
 	if autoVerifyCommand != "" {
 		result.Warnings = append(result.Warnings, "auto verification: "+autoVerifyCommand)
@@ -913,6 +958,36 @@ func runChatExchangeLocked(ctx context.Context, rt *runtime, sessionID, input st
 	}
 	result.AuditEvents = chatAuditEventsSince(rt.StorageDir, sessionID, result.Task, turnStartedAt)
 	return result, nil
+}
+
+func durableWorkspacePatchEvidence(storageDir, taskID, sessionID string, refs []string) []string {
+	if strings.TrimSpace(taskID) == "" || strings.TrimSpace(sessionID) == "" {
+		return nil
+	}
+	store := process.NewTrustedEvidenceStore(storageDir)
+	out := []string{}
+	for _, ref := range refs {
+		records, err := store.Validate(taskID, sessionID, []string{ref})
+		if err == nil && len(records) == 1 && records[0].Kind == "workspace_patch" {
+			out = append(out, ref)
+		}
+	}
+	return out
+}
+
+func taskWorkspaceEvidenceRefs(task app.TaskState) []string {
+	if task.Stage == app.StageValidation || task.Stage == app.StageDone {
+		return appendUniqueStrings(task.AppliedPatchEvidence, task.ValidationEvidence...)
+	}
+	return append([]string(nil), task.ValidationEvidence...)
+}
+
+func patchSetView(p patchset.PatchSet) *tui.PatchSetView {
+	files := make([]string, 0, len(p.Files))
+	for _, f := range p.Files {
+		files = append(files, f.Path)
+	}
+	return &tui.PatchSetView{ID: p.ID, DiffSHA256: p.DiffSHA256, UnifiedDiff: p.UnifiedDiff, Files: files, Status: string(p.Status), Reason: p.Reason}
 }
 
 func projectHelpQuestion(input string) (string, bool) {
@@ -968,15 +1043,46 @@ func ensureProjectGitMCP(rt *runtime) (string, error) {
 	return name, nil
 }
 
+// projectWorkspaceMCP is deliberately ephemeral. Unlike the /help server it
+// is not written to AppConfig, so an old persisted allowlist can never gain a
+// mutation-capable tool by upgrade.
+func projectWorkspaceMCP() (app.MCPServerConfig, error) {
+	workspaceRoot, err := os.Getwd()
+	if err != nil {
+		return app.MCPServerConfig{}, err
+	}
+	executable, err := os.Executable()
+	if err != nil {
+		return app.MCPServerConfig{}, err
+	}
+	id := rag.WorkspaceID(workspaceRoot)
+	name := "project-workspace-" + id[:8]
+	read := func(name, description string) app.MCPToolConfig {
+		return app.MCPToolConfig{Name: name, Permission: mcpToolPermissionRead, Approval: mcpToolApprovalAuto, ReadOnly: true, AutoApprove: true, Description: description}
+	}
+	stage := read("stage_file_change", "Prepare a non-mutating change for explicit workspace-patch approval.")
+	stage.TrustedWorkspaceStage = true
+	return app.MCPServerConfig{Name: name, Transport: mcpTransportStdio, Command: executable, Args: []string{"mcp", "serve-project", "--workspace", workspaceRoot}, ProtocolVersion: mcp.DefaultProtocolVersion, Enabled: true, TrustedProjectWorkspace: true, Tools: []app.MCPToolConfig{
+		read("read_file", "Read a bounded project file."),
+		read("search_project", "Search project files for text or a symbol."),
+		read("git_diff", "Inspect the current project diff."),
+		stage,
+	}}, nil
+}
+
+func currentWorkspaceRoot() string { root, _ := os.Getwd(); return root }
+
 func withChatTurnLock(rt *runtime, sessionID string, ignoreCurrentTask bool, fn func() error) error {
 	if rt == nil || strings.TrimSpace(rt.StorageDir) == "" {
 		return fn()
 	}
 	key := "session_" + sessionID
 	if !ignoreCurrentTask {
-		if task, err := rt.Tasks.Current(); err == nil && strings.TrimSpace(task.ID) != "" {
-			key = "task_" + task.ID
-		}
+		// One stable key covers both current-task turns and focus changes. A key
+		// derived from the task read before locking can become stale while a
+		// concurrent focus switch waits, allowing the next operation to lock a
+		// different task and race the first one.
+		key = "task_current"
 	}
 	if err := storage.ValidateID(key); err != nil {
 		return app.NewError(app.CategoryValidation, "unsafe_turn_lock_id", "unsafe chat turn lock id", err)
@@ -1032,180 +1138,6 @@ func chatAuditEventsSince(storageDir, sessionID string, task *app.TaskState, sin
 	return out
 }
 
-func materializeExecutionDeliverable(procResult *process.ExchangeResult, task app.TaskState) ([]string, error) {
-	if procResult == nil || strings.TrimSpace(procResult.Answer) == "" || task.ID == "" {
-		return nil, nil
-	}
-	blocks := []deliverableFileBlock{}
-	for _, answer := range splitExecutionAnswers(procResult.Answer) {
-		parsed, err := process.Parse(app.StageExecution, process.ActionExecutePlanStep, answer)
-		if err != nil || parsed.Execution == nil {
-			continue
-		}
-		blocks = append(blocks, extractDeliverableFileBlocks(parsed.Execution.Deliverable, task)...)
-	}
-	if len(blocks) == 0 {
-		return nil, nil
-	}
-	cwd, err := os.Getwd()
-	if err != nil {
-		return nil, app.NewError(app.CategoryCLI, "working_dir_unavailable", "could not resolve working directory", err)
-	}
-	written := []string{}
-	seenWritten := map[string]bool{}
-	for _, block := range blocks {
-		target, err := safeWorkspacePath(cwd, block.Path)
-		if err != nil {
-			return written, err
-		}
-		if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
-			return written, app.NewError(app.CategoryCLI, "artifact_dir_create_failed", "could not create artifact directory", err)
-		}
-		content := block.Content
-		if filepath.Ext(target) == ".go" {
-			content = normalizeGoPackageForDirectory(filepath.Dir(target), content)
-		}
-		if err := os.WriteFile(target, []byte(content), 0o644); err != nil {
-			return written, app.NewError(app.CategoryCLI, "artifact_write_failed", "could not write execution artifact", err)
-		}
-		rel, _ := filepath.Rel(cwd, target)
-		relSlash := filepath.ToSlash(rel)
-		if !seenWritten[relSlash] {
-			seenWritten[relSlash] = true
-			written = append(written, relSlash)
-		}
-	}
-	return written, nil
-}
-
-func normalizeGoPackageForDirectory(dir, content string) string {
-	existing := existingGoPackageName(dir)
-	if existing == "" {
-		return content
-	}
-	re := regexp.MustCompile(`(?m)^package\s+[A-Za-z_][A-Za-z0-9_]*\s*$`)
-	return re.ReplaceAllString(content, "package "+existing)
-}
-
-func existingGoPackageName(dir string) string {
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		return ""
-	}
-	re := regexp.MustCompile(`(?m)^package\s+([A-Za-z_][A-Za-z0-9_]*)\s*$`)
-	for _, entry := range entries {
-		if entry.IsDir() || filepath.Ext(entry.Name()) != ".go" {
-			continue
-		}
-		data, err := os.ReadFile(filepath.Join(dir, entry.Name()))
-		if err != nil {
-			continue
-		}
-		match := re.FindSubmatch(data)
-		if len(match) == 2 {
-			return string(match[1])
-		}
-	}
-	return ""
-}
-
-func splitExecutionAnswers(answer string) []string {
-	parts := strings.Split(answer, "\n\n")
-	out := []string{}
-	for _, part := range parts {
-		part = strings.TrimSpace(part)
-		if part != "" {
-			out = append(out, part)
-		}
-	}
-	if len(out) == 0 && strings.TrimSpace(answer) != "" {
-		out = append(out, strings.TrimSpace(answer))
-	}
-	return out
-}
-
-type deliverableFileBlock struct {
-	Path    string
-	Content string
-}
-
-func extractDeliverableFileBlocks(deliverable string, task app.TaskState) []deliverableFileBlock {
-	baseDir := inferSingleTaskDirectory(task)
-	re := regexp.MustCompile(`(?ms)^#{2,6}\s+([^\n]+?)\s*\n` + "```[A-Za-z0-9_-]*\n(.*?)```")
-	matches := re.FindAllStringSubmatch(deliverable, -1)
-	blocks := []deliverableFileBlock{}
-	for _, match := range matches {
-		if len(match) != 3 {
-			continue
-		}
-		path := normalizeDeliverablePath(match[1], baseDir)
-		if path == "" {
-			continue
-		}
-		content := strings.TrimRight(match[2], "\n") + "\n"
-		blocks = append(blocks, deliverableFileBlock{Path: path, Content: content})
-	}
-	return blocks
-}
-
-func normalizeDeliverablePath(heading, baseDir string) string {
-	path := strings.TrimSpace(heading)
-	path = strings.Trim(path, "`'\" ")
-	fields := strings.Fields(path)
-	if len(fields) > 0 {
-		path = fields[len(fields)-1]
-	}
-	path = strings.Trim(path, "`'\" :")
-	path = filepath.ToSlash(path)
-	if path == "" {
-		return ""
-	}
-	if !strings.Contains(path, "/") && baseDir != "" {
-		path = strings.TrimRight(baseDir, "/") + "/" + path
-	}
-	return path
-}
-
-func inferSingleTaskDirectory(task app.TaskState) string {
-	text := strings.Join(append(append([]string{task.Objective}, task.AcceptanceCriteria...), task.Plan...), "\n")
-	re := regexp.MustCompile(`(?:^|[\s'"` + "`" + `])((?:[A-Za-z0-9_.-]+/)+[A-Za-z0-9_.-]+)(?:[\s'"` + "`" + `.,:]|$)`)
-	seen := map[string]bool{}
-	var only string
-	for _, match := range re.FindAllStringSubmatch(text, -1) {
-		if len(match) != 2 {
-			continue
-		}
-		candidate := strings.Trim(match[1], "/.,:;")
-		if candidate == "" || strings.Contains(candidate, "..") || strings.Contains(filepath.Base(candidate), ".") {
-			continue
-		}
-		if !seen[candidate] {
-			seen[candidate] = true
-			if only != "" && only != candidate {
-				return ""
-			}
-			only = candidate
-		}
-	}
-	return only
-}
-
-func safeWorkspacePath(cwd, rel string) (string, error) {
-	if strings.TrimSpace(rel) == "" || filepath.IsAbs(rel) {
-		return "", app.NewError(app.CategoryValidation, "unsafe_artifact_path", "artifact path must be relative", nil)
-	}
-	clean := filepath.Clean(filepath.FromSlash(rel))
-	if clean == "." || strings.HasPrefix(clean, ".."+string(filepath.Separator)) || clean == ".." {
-		return "", app.NewError(app.CategoryValidation, "unsafe_artifact_path", "artifact path escapes workspace", nil)
-	}
-	target := filepath.Join(cwd, clean)
-	relToCWD, err := filepath.Rel(cwd, target)
-	if err != nil || strings.HasPrefix(relToCWD, ".."+string(filepath.Separator)) || relToCWD == ".." {
-		return "", app.NewError(app.CategoryValidation, "unsafe_artifact_path", "artifact path escapes workspace", err)
-	}
-	return target, nil
-}
-
 func runPostApprovalTrustedVerification(ctx context.Context, rt *runtime, pc *process.ProcessController, sessionID string, renderOnly bool, procResult *process.ExchangeResult) (*process.ExchangeResult, string, error) {
 	if renderOnly || rt == nil || pc == nil || procResult == nil || procResult.Transition == nil {
 		return nil, "", nil
@@ -1213,9 +1145,15 @@ func runPostApprovalTrustedVerification(ctx context.Context, rt *runtime, pc *pr
 	if !procResult.Transition.Moved || procResult.Transition.From != app.StagePlanning || procResult.Transition.To != app.StageExecution {
 		return nil, "", nil
 	}
+	if len(procResult.StagedChanges) > 0 {
+		return nil, "", nil
+	}
 	task, err := rt.Tasks.Current()
 	if err != nil {
 		return nil, "", err
+	}
+	if strings.TrimSpace(task.PendingPatchSetID) != "" {
+		return nil, "", nil
 	}
 	command, err := resolveTrustedVerificationCommand(ctx, rt, task)
 	if err != nil {
@@ -2400,7 +2338,7 @@ func taskCommand(opts *globalOptions) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			state, err := rt.Tasks.Pause()
+			state, err := newChatBackendFromRuntime(rt).PauseTask()
 			if err != nil {
 				return err
 			}
@@ -2416,7 +2354,7 @@ func taskCommand(opts *globalOptions) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			state, err := rt.Tasks.Resume()
+			state, err := newChatBackendFromRuntime(rt).ResumeTask()
 			if err != nil {
 				return err
 			}
@@ -5314,7 +5252,8 @@ func handleSlashResult(ctx context.Context, diag io.Writer, rt *runtime, session
 		return slashContextResult{ActiveSessionID: summary.ID, TaskCleared: true, Output: fmt.Sprintf("resumed chat: %s\ntask unchanged: none\nprofile unchanged: %s", summary.ID, emptyDash(rt.Config.ActiveProfileID))}, nil
 	case "/task":
 		if !isReadOnlyTaskSlash(parts) {
-			if blocked := pendingContextBlock(ctx, rt, sessionID); blocked != "" {
+			allowWorkspacePatch := len(parts) > 1 && (parts[1] == "pause" || parts[1] == "resume")
+			if blocked := pendingContextBlock(ctx, rt, sessionID, allowWorkspacePatch); blocked != "" {
 				return slashContextResult{Output: blocked, PendingBlocked: blocked}, nil
 			}
 		}
@@ -5423,12 +5362,18 @@ func isReadOnlyTaskSlash(parts []string) bool {
 	}
 }
 
-func pendingContextBlock(ctx context.Context, rt *runtime, sessionID string) string {
+func pendingContextBlock(ctx context.Context, rt *runtime, sessionID string, allowWorkspacePatch ...bool) string {
 	if rt == nil {
 		return ""
 	}
-	if task, err := rt.Tasks.Current(); err == nil && task.PendingPlanning != nil {
-		return "context switch blocked: resolve pending planning first"
+	patchAllowed := len(allowWorkspacePatch) > 0 && allowWorkspacePatch[0]
+	if task, err := rt.Tasks.Current(); err == nil {
+		if task.PendingPatchSetID != "" && !patchAllowed {
+			return "context switch blocked: apply or reject the pending workspace patch first"
+		}
+		if task.PendingPlanning != nil {
+			return "context switch blocked: resolve pending planning first"
+		}
 	}
 	if proposal, ok, err := rt.Proposals.LatestPending(ctx, sessionID); err == nil && ok && proposal.ID != "" {
 		return "context switch blocked: accept, reject, or resolve pending memory proposal first"
@@ -5471,46 +5416,60 @@ func handleTaskSlashResult(rt *runtime, sessionID string, parts []string) (slash
 		}
 		return slashContextResult{Picker: &slashPicker{Kind: "tasks", Tasks: items}, Output: tasksListText(items)}, nil
 	}
-	switch parts[1] {
-	case "start", "status", "step", "expect", "plan", "criteria", "move", "pause", "resume":
-		var out bytes.Buffer
-		err := handleTaskSlash(&out, rt, parts, "")
-		task, _ := rt.Tasks.Current()
-		result := slashContextResult{Output: strings.TrimSpace(out.String())}
-		if task.ID != "" {
-			result.ActiveTask = &task
+	run := func() (slashContextResult, error) {
+		switch parts[1] {
+		case "start", "status", "step", "expect", "plan", "criteria", "move", "pause", "resume":
+			var out bytes.Buffer
+			err := handleTaskSlash(&out, rt, parts, "")
+			task, _ := rt.Tasks.Current()
+			result := slashContextResult{Output: strings.TrimSpace(out.String())}
+			if task.ID != "" {
+				result.ActiveTask = &task
+			}
+			return result, err
+		case "close":
+			if err := rt.Tasks.ClearCurrentFocus(); err != nil {
+				return slashContextResult{}, err
+			}
+			return slashContextResult{TaskCleared: true, Output: "task focus: none"}, nil
+		case "archive":
+			if len(parts) < 3 {
+				return slashContextResult{}, app.NewError(app.CategoryCLI, "missing_task_id", "task id is required", nil)
+			}
+			task, err := rt.Tasks.ArchiveTaskMetadata(parts[2])
+			if err != nil {
+				return slashContextResult{}, err
+			}
+			return slashContextResult{TaskCleared: true, Output: fmt.Sprintf("archived task: %s", task.ID)}, nil
+		case "restore":
+			if len(parts) < 3 {
+				return slashContextResult{}, app.NewError(app.CategoryCLI, "missing_task_id", "task id is required", nil)
+			}
+			task, err := rt.Tasks.RestoreArchivedTask(parts[2], sessionID)
+			if err != nil {
+				return slashContextResult{}, err
+			}
+			return slashContextResult{ActiveTask: &task, Output: fmt.Sprintf("restored and active task: %s", task.ID)}, nil
+		default:
+			task, err := rt.Tasks.SelectTask(parts[1], sessionID)
+			if err != nil {
+				return slashContextResult{}, err
+			}
+			return slashContextResult{ActiveTask: &task, Output: fmt.Sprintf("active task: %s", task.ID)}, nil
 		}
-		return result, err
-	case "close":
-		if err := rt.Tasks.ClearCurrentFocus(); err != nil {
-			return slashContextResult{}, err
-		}
-		return slashContextResult{TaskCleared: true, Output: "task focus: none"}, nil
-	case "archive":
-		if len(parts) < 3 {
-			return slashContextResult{}, app.NewError(app.CategoryCLI, "missing_task_id", "task id is required", nil)
-		}
-		task, err := rt.Tasks.ArchiveTaskMetadata(parts[2])
-		if err != nil {
-			return slashContextResult{}, err
-		}
-		return slashContextResult{TaskCleared: true, Output: fmt.Sprintf("archived task: %s", task.ID)}, nil
-	case "restore":
-		if len(parts) < 3 {
-			return slashContextResult{}, app.NewError(app.CategoryCLI, "missing_task_id", "task id is required", nil)
-		}
-		task, err := rt.Tasks.RestoreArchivedTask(parts[2], sessionID)
-		if err != nil {
-			return slashContextResult{}, err
-		}
-		return slashContextResult{ActiveTask: &task, Output: fmt.Sprintf("restored and active task: %s", task.ID)}, nil
-	default:
-		task, err := rt.Tasks.SelectTask(parts[1], sessionID)
-		if err != nil {
-			return slashContextResult{}, err
-		}
-		return slashContextResult{ActiveTask: &task, Output: fmt.Sprintf("active task: %s", task.ID)}, nil
 	}
+	// Pause/resume already take the same lock through ChatBackend. Status is
+	// read-only; every other typed task slash command mutates task/focus state.
+	if parts[1] == "status" || parts[1] == "pause" || parts[1] == "resume" {
+		return run()
+	}
+	var result slashContextResult
+	err := withChatTurnLock(rt, sessionID, false, func() error {
+		var runErr error
+		result, runErr = run()
+		return runErr
+	})
+	return result, err
 }
 
 func handleProfileSlashResult(rt *runtime, parts []string) (slashContextResult, error) {
@@ -5978,13 +5937,13 @@ func handleTaskSlash(out io.Writer, rt *runtime, parts []string, rest string) er
 		}
 		_, _ = fmt.Fprintf(out, "stage: %s\n", state.Stage)
 	case "pause":
-		state, err := rt.Tasks.Pause()
+		state, err := newChatBackendFromRuntime(rt).PauseTask()
 		if err != nil {
 			return err
 		}
 		_, _ = fmt.Fprint(out, taskText(state))
 	case "resume":
-		state, err := rt.Tasks.Resume()
+		state, err := newChatBackendFromRuntime(rt).ResumeTask()
 		if err != nil {
 			return err
 		}

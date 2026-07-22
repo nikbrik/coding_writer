@@ -365,6 +365,22 @@ func TestOpenRouterSendsToolsAndParsesToolCalls(t *testing.T) {
 	}
 }
 
+func TestToolDefinitionTrustIsNotSerialized(t *testing.T) {
+	data, err := json.Marshal(ToolDefinition{
+		Type:       "function",
+		Permission: ToolPermissionRead,
+		Trust:      ToolTrustWorkspaceStage,
+		Function:   ToolFunction{Name: "project_workspace_deadbeef__stage_file_change"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	encoded := string(data)
+	if strings.Contains(encoded, "workspace_stage") || strings.Contains(encoded, "trust") || strings.Contains(encoded, "permission") {
+		t.Fatalf("internal tool metadata leaked to provider payload: %s", encoded)
+	}
+}
+
 func TestOpenRouterRetryBackoffRespectsCancellation(t *testing.T) {
 	t.Setenv("OPENROUTER_API_KEY", "test-key")
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

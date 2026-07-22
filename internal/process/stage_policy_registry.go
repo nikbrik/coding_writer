@@ -103,12 +103,12 @@ func executionSchemaText() string {
 	return `{
   "stage": "execution",
   "summary": "string, required",
-  "deliverable": "string, required; concrete read-only code output for this step. For implementation tasks include a fenced code block or unified diff. Use blocker explanation only when blocked.",
+  "deliverable": "string, optional; short PatchSet review note after staging, read-only analysis, or blocker explanation. Do not substitute chat-only code for stage_file_change.",
   "current_step": "string, current step just worked on",
   "completed_steps": ["string"],
   "next_step": "string, next persisted current_step if any",
   "changed_artifacts": ["string"],
-  "verification": ["string; use 'not run' unless trusted tool evidence exists"],
+  "verification": ["string; use 'pending user Apply' after staging and 'not run' without applied evidence"],
   "blockers": ["string"],
   "next_signal": "continue_execution | planning_required | ready_for_validation"
 }`

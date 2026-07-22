@@ -19,7 +19,7 @@ func RunValidators(resp ParsedResponse) []string {
 	case app.StagePlanning:
 		errs = append(errs, validatePlanning(resp.Planning, resp.Raw)...)
 	case app.StageExecution:
-		errs = append(errs, validateExecution(resp.Execution, resp.TrustedEvidence...)...)
+		errs = append(errs, validateExecutionWithWorkspace(resp.Execution, resp.StagedArtifacts, resp.AppliedArtifacts, resp.WorkspaceStageAvailable, resp.TrustedEvidence...)...)
 	case app.StageValidation:
 		errs = append(errs, validateValidation(resp.Validation, resp.TrustedEvidence...)...)
 	case app.StageDone:
@@ -41,7 +41,7 @@ func RunStructuralValidators(resp ParsedResponse) []string {
 	case app.StagePlanning:
 		errs = append(errs, validatePlanningStructural(resp.Planning)...)
 	case app.StageExecution:
-		errs = append(errs, validateExecutionStructural(resp.Execution, resp.TrustedEvidence...)...)
+		errs = append(errs, validateExecutionStructuralWithWorkspace(resp.Execution, resp.StagedArtifacts, resp.AppliedArtifacts, resp.WorkspaceStageAvailable, resp.TrustedEvidence...)...)
 	case app.StageValidation:
 		errs = append(errs, validateValidationStructural(resp.Validation, resp.TrustedEvidence...)...)
 	case app.StageDone:

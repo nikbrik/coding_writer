@@ -112,6 +112,12 @@
 **Reason**: Captured trusted workflow bootstrap, RAG location validation, and least-privilege setup-go cache lessons from real GitHub/TUI acceptance.
 
 ---
+## 2026-07-19 | Day 34 filesystem mutation trust boundary
+**Applied**: RULE-001
+**Files**: .agents/rules/validation.md
+**Reason**: Require typed provenance and adversarial validation for agent-driven filesystem mutations before completion.
+
+---
 ## 2026-07-22 | preserve existing environment secrets
 **Applied**: RULE-001, ERROR-001, VALIDATOR-001
 **Files**: .agents/rules/always.md, .agents/learnings/ERRORS.md, scripts/validate-kilo-harness.mjs
