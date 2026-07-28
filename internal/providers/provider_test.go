@@ -37,6 +37,13 @@ func TestInferencePolicyAppliesSettingsByPurpose(t *testing.T) {
 	}
 }
 
+func TestSaveUserCredentialRejectsEmptyKey(t *testing.T) {
+	err := SaveUserCredential(" \t\n")
+	if err == nil || app.AsError(err).Code != "missing_api_key" {
+		t.Fatalf("want missing_api_key, got %v", err)
+	}
+}
+
 func TestOpenRouterSendsOllamaInferenceParameters(t *testing.T) {
 	var requestBody map[string]any
 	provider := NewOpenAICompatibleProvider("http://127.0.0.1:11434/v1", "", true)

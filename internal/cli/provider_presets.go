@@ -148,7 +148,7 @@ func providerListText(active string) string {
 		b.WriteString(fmt.Sprintf("  %s %-10s %-28s %s\n", marker, preset.ID, key, preset.Detail))
 		b.WriteString(fmt.Sprintf("      %s\n", preset.BaseURL))
 	}
-	b.WriteString("usage: /provider <openrouter|openai|ollama|lmstudio|llamacpp>")
+	b.WriteString("usage: /provider <openrouter|openai|ollama|lmstudio|llamacpp> | /provider auth | /provider check")
 	return strings.TrimRight(b.String(), "\n")
 }
 

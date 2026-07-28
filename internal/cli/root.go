@@ -1629,6 +1629,7 @@ type slashContextResult struct {
 	ActiveConfig    *app.AppConfig
 	Picker          *slashPicker
 	PendingRAG      *tui.RAGPendingAction
+	ProviderAuth    *tui.ProviderAuthRequest
 	PendingBlocked  string
 }
 
@@ -2420,8 +2421,8 @@ func privacyCommand(opts *globalOptions) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			summary := map[string]any{"ok": true, "api_key": "OPENROUTER_API_KEY env-only; never persisted", "provider_data": []string{"rendered prompt", "latest exchange", "classifier payload"}, "storage_dir": storageDir, "prompt_audit": "ASSISTANT_PROMPT_AUDIT stores metadata/hash only; ASSISTANT_RAW_PROMPT_AUDIT stores raw prompts", "raw_transcripts": "not required in P0", "purge": "assistant privacy purge --audit --yes removes prompts.jsonl and audit files"}
-			return writeOutput(cmd.OutOrStdout(), opts.JSON, summary, "OPENROUTER_API_KEY env-only; prompts sent to provider; memory/profile/task stored local. ASSISTANT_PROMPT_AUDIT stores metadata/hash only; ASSISTANT_RAW_PROMPT_AUDIT stores raw prompts. Purge with: assistant privacy purge --audit --yes\n")
+			summary := map[string]any{"ok": true, "api_key": "OpenRouter key may be stored in macOS Keychain; never in app config, memory, task, audit, or transcript files", "provider_data": []string{"rendered prompt", "latest exchange", "classifier payload"}, "storage_dir": storageDir, "prompt_audit": "ASSISTANT_PROMPT_AUDIT stores metadata/hash only; ASSISTANT_RAW_PROMPT_AUDIT stores raw prompts", "raw_transcripts": "not required in P0", "purge": "assistant privacy purge --audit --yes removes prompts.jsonl and audit files"}
+			return writeOutput(cmd.OutOrStdout(), opts.JSON, summary, "OpenRouter key may be stored in macOS Keychain; never in app config, memory, task, audit, or transcript files. Prompts are sent to the provider. ASSISTANT_PROMPT_AUDIT stores metadata/hash only; ASSISTANT_RAW_PROMPT_AUDIT stores raw prompts. Purge with: assistant privacy purge --audit --yes\n")
 		},
 	}
 	cmd.AddCommand(privacyPurgeCommand(opts))
@@ -5270,6 +5271,25 @@ func handleSlashResult(ctx context.Context, diag io.Writer, rt *runtime, session
 		if len(parts) == 1 {
 			return slashContextResult{ActiveConfig: &rt.Config, Picker: &slashPicker{Kind: "providers", Providers: providerPresets()}, Output: providerListText(rt.Config.ActiveProviderID)}, nil
 		}
+		if len(parts) == 2 && parts[1] == "auth" {
+			if app.NormalizeProviderID(rt.Config.ActiveProviderID) != app.ProviderOpenRouter {
+				return slashContextResult{Output: "provider auth is available for OpenRouter only"}, nil
+			}
+			return slashContextResult{ProviderAuth: &tui.ProviderAuthRequest{ProviderID: app.ProviderOpenRouter}, Output: "OpenRouter key input opened; paste the key and press Enter. The value is masked and saved only in macOS Keychain."}, nil
+		}
+		if len(parts) == 2 && parts[1] == "check" {
+			provider, ok := rt.ensureProvider().(*providers.OpenRouterProvider)
+			if !ok {
+				return slashContextResult{Output: "provider check is unavailable for this provider"}, nil
+			}
+			checkCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+			defer cancel()
+			models, err := provider.ListModels(checkCtx)
+			if err != nil {
+				return slashContextResult{}, err
+			}
+			return slashContextResult{Output: fmt.Sprintf("provider authorization: ok\nmodels available: %d", len(models))}, nil
+		}
 		cfg, err := setActiveProvider(rt, diag, parts[1])
 		if err != nil {
 			return slashContextResult{}, err
@@ -5534,6 +5554,8 @@ Profile/long:
 Providers/models:
   /provider                    list provider presets
   /provider <id>               switch provider: openrouter, openai, ollama, lmstudio, llamacpp
+  /provider auth               enter masked OpenRouter key; save in macOS Keychain
+  /provider check              check active provider authorization
   /model                       open model picker
   /model <id>                  set active model
 Local LLM optimization:
@@ -5661,6 +5683,8 @@ func handleSlashLegacy(ctx context.Context, out io.Writer, diag io.Writer, rt *r
 		help := `Slash commands:
   /provider                      list provider presets
   /provider <id>                 switch provider: openrouter, openai, ollama, lmstudio, llamacpp
+  /provider auth                 enter masked OpenRouter key in TUI
+  /provider check                check active provider authorization
   /model                         open model picker
   /model <id>                    set active model
   /profile [id|create <id>]      show/set/create active profile
@@ -5687,7 +5711,7 @@ func handleSlashLegacy(ctx context.Context, out io.Writer, diag io.Writer, rt *r
   /exit                          leave REPL`
 		_, _ = fmt.Fprintln(out, help)
 	case "/privacy":
-		_, _ = fmt.Fprintln(out, "OPENROUTER_API_KEY env-only; memory/profile/task stored local.")
+		_, _ = fmt.Fprintln(out, "OpenRouter key may be stored in macOS Keychain; memory/profile/task stored local.")
 	case "/profile":
 		if len(parts) == 1 {
 			profile, err := rt.activeProfile()

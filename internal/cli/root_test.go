@@ -3207,6 +3207,24 @@ func TestProviderSlashListsAndPersistsOllamaPreset(t *testing.T) {
 	}
 }
 
+func TestProviderSlashOpensMaskedOpenRouterAuth(t *testing.T) {
+	storageDir := t.TempDir()
+	rt, err := newRuntime(context.Background(), &globalOptions{StorageDir: storageDir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, err := handleSlashResult(context.Background(), io.Discard, rt, "session_test", "/provider auth")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.ProviderAuth == nil || result.ProviderAuth.ProviderID != app.ProviderOpenRouter {
+		t.Fatalf("missing OpenRouter auth request: %+v", result)
+	}
+	if strings.Contains(result.Output, "OPENROUTER_API_KEY=") {
+		t.Fatalf("auth prompt must not request a key in slash text: %q", result.Output)
+	}
+}
+
 func TestProviderSlashPersistsOpenAIPresetWithOwnKeyEnv(t *testing.T) {
 	storageDir := t.TempDir()
 	rt, err := newRuntime(context.Background(), &globalOptions{StorageDir: storageDir, Model: "qwen3.5:9b", OpenRouterBaseURL: app.DefaultOllamaBaseURL, TrustOpenRouterBaseURL: true})
@@ -3629,7 +3647,7 @@ func TestMemoryProposeDisclosesProviderBeforeModelLookup(t *testing.T) {
 	var out, stderr bytes.Buffer
 	cmd.SetOut(&out)
 	cmd.SetErr(&stderr)
-	cmd.SetArgs([]string{"--storage-dir", storageDir, "--model", "openai/gpt-4.1-mini", "memory", "propose"})
+	cmd.SetArgs([]string{"--storage-dir", storageDir, "--model", "openai/gpt-4.1-mini", "--openrouter-base-url", "https://provider.invalid/v1", "--trust-openrouter-base-url", "memory", "propose"})
 	if err := cmd.Execute(); err == nil || app.AsError(err).Code != "missing_api_key" {
 		t.Fatalf("want missing_api_key after disclosure, got %v", err)
 	}

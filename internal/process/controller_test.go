@@ -2412,6 +2412,34 @@ func TestProcessControllerAutoStartsPlanningIntent(t *testing.T) {
 	}
 }
 
+func TestProcessControllerAutoStartPreservesAuthoritativePlanRoute(t *testing.T) {
+	ctrl, fake, _ := newTestController(t)
+	fake.ChatResponse = `{"stage":"planning","summary":"map the code","assumptions":[],"acceptance_criteria":["map saved"],"plan":["search usages"],"open_questions":[],"readiness":"ready_for_execution_proposal"}`
+	route := TurnRoute{
+		Workflow:         TurnWorkflowTask,
+		ActionKind:       ActionPlanTask,
+		TransitionSignal: "none",
+		KnowledgeStatus:  KnowledgeNeedsTool,
+	}
+	res, err := ctrl.RunExchange(WithTurnRoute(context.Background(), route), ExchangeInput{
+		SessionID: "authoritative_plan_autostart",
+		Input:     "Find usages and create a map.",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Transition == nil || !res.Transition.Moved || res.Transition.To != app.StagePlanning {
+		t.Fatalf("expected planning task auto-start: %+v", res.Transition)
+	}
+	current, err := ctrl.Tasks.Current()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if current.PendingPlanning == nil || current.PendingPlanning.Summary != "map the code" {
+		t.Fatalf("authoritative plan route was lost after auto-start: %+v", current)
+	}
+}
+
 func TestProcessControllerPlanningContinueWithoutPendingReplans(t *testing.T) {
 	ctx := context.Background()
 	ctrl, fake, _ := newTestController(t)

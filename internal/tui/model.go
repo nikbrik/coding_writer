@@ -128,6 +128,8 @@ type Model struct {
 	warnings            []string
 	appliedArtifacts    []string
 	patchSet            *PatchSetView
+	providerAuth        *ProviderAuthRequest
+	providerKey         []rune
 	ragContext          app.RAGContext
 	contextExpanded     bool
 	timelineAnchorTop   bool
@@ -160,6 +162,8 @@ type exchangeFinishedMsg struct {
 	resp  ChatResponse
 	err   error
 }
+
+type providerCredentialSavedMsg struct{ err error }
 
 type streamDeltaMsg struct {
 	delta  string
@@ -447,6 +451,18 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		} else {
 			cmds = append(cmds, m.loadCurrentState())
 		}
+	case providerCredentialSavedMsg:
+		m.busy = false
+		m.busyLabel = ""
+		m.input.SetValue("")
+		m.input.Focus()
+		if msg.err != nil {
+			m.err = app.AsError(msg.err)
+			m.appendEvent("error", "", m.err.Code, m.err.Message, "error")
+		} else {
+			m.err = nil
+			m.appendEvent("command", "", "/provider auth", "OpenRouter key saved in macOS Keychain. Run /provider check.", "info")
+		}
 	case memoryAppliedMsg:
 		m.busy = false
 		m.busyLabel = ""
@@ -555,6 +571,41 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				break
 			}
 			break
+		}
+		if m.providerAuth != nil {
+			switch msg.String() {
+			case "esc":
+				m.providerAuth, m.providerKey = nil, nil
+				m.input.SetValue("")
+				m.appendEvent("command", "", "/provider auth", "key input cancelled", "info")
+				inputHandled = true
+				break
+			case "enter":
+				key := string(m.providerKey)
+				providerID := m.providerAuth.ProviderID
+				m.providerAuth, m.providerKey = nil, nil
+				m.input.SetValue("")
+				m.busy, m.busyLabel = true, "saving provider key"
+				cmds = append(cmds, m.saveProviderCredential(providerID, key))
+				inputHandled = true
+				break
+			case "backspace", "delete":
+				if len(m.providerKey) > 0 {
+					m.providerKey = m.providerKey[:len(m.providerKey)-1]
+				}
+				m.input.SetValue(strings.Repeat("•", len(m.providerKey)))
+				inputHandled = true
+				break
+			default:
+				if len(msg.Runes) > 0 {
+					m.providerKey = append(m.providerKey, msg.Runes...)
+					m.input.SetValue(strings.Repeat("•", len(m.providerKey)))
+					inputHandled = true
+				}
+			}
+			if inputHandled {
+				break
+			}
 		}
 		if m.decisionMenuActive() {
 			next, cmd, handled := m.updateDecisionMenu(msg)
@@ -704,6 +755,9 @@ func (m Model) View() string {
 	body := bodyModel.bodyView()
 	footer := m.footerView()
 	input := m.input.View()
+	if m.providerAuth != nil {
+		input = "OpenRouter key (masked; Enter saves, Esc cancels):\n" + input
+	}
 	if m.modelPicker != nil {
 		body = m.modelPickerView()
 		slashHelp = ""
@@ -1446,6 +1500,8 @@ func slashCommandCatalog() []slashCommandItem {
 		{Command: "/help", Description: "show available commands"},
 		{Command: "/help <question>", Description: "ask about current project using RAG and Git MCP"},
 		{Command: "/exit", Description: "quit TUI"},
+		{Command: "/provider auth", Description: "save masked OpenRouter key in Keychain"},
+		{Command: "/provider check", Description: "check provider authorization"},
 	}
 }
 
@@ -1991,6 +2047,22 @@ func (m *Model) applySlashResponse(resp SlashResponse) {
 		m.pendingRAG = resp.PendingRAG
 		m.contextExpanded = true
 		m.appendEvent("rag", stageOfTask(m.task), resp.PendingRAG.Title, resp.PendingRAG.Detail, "warning")
+	}
+	if resp.ProviderAuth != nil {
+		m.providerAuth = resp.ProviderAuth
+		m.providerKey = nil
+		m.input.SetValue("")
+		m.input.Focus()
+	}
+}
+
+func (m Model) saveProviderCredential(providerID, key string) tea.Cmd {
+	return func() tea.Msg {
+		backend, ok := m.backend.(ProviderCredentialBackend)
+		if !ok {
+			return providerCredentialSavedMsg{err: app.NewError(app.CategoryCLI, "provider_auth_unsupported", "this TUI backend cannot save provider credentials", nil)}
+		}
+		return providerCredentialSavedMsg{err: backend.SaveProviderCredential(m.ctx, providerID, key)}
 	}
 }
 

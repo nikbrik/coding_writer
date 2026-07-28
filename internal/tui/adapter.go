@@ -38,6 +38,13 @@ type Backend interface {
 	Evidence(ctx context.Context, taskID, sessionID string, refs []string) ([]EvidenceView, error)
 }
 
+// ProviderCredentialBackend is intentionally separate from Backend so the raw
+// key is accepted only by a dedicated masked TUI interaction, never a slash
+// command or normal chat exchange.
+type ProviderCredentialBackend interface {
+	SaveProviderCredential(ctx context.Context, providerID, key string) error
+}
+
 type PatchSetBackend interface {
 	ApplyPatchSet(ctx context.Context, sessionID, patchSetID, expectedDiff string) (ChatResponse, error)
 	RejectPatchSet(ctx context.Context, sessionID, patchSetID string) (ChatResponse, error)
@@ -122,6 +129,11 @@ type SlashResponse struct {
 	Picker          *PickerPayload
 	PendingRAG      *RAGPendingAction
 	PendingBlocked  string
+	ProviderAuth    *ProviderAuthRequest
+}
+
+type ProviderAuthRequest struct {
+	ProviderID string
 }
 
 type RAGPendingAction struct {

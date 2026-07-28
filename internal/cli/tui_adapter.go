@@ -301,6 +301,20 @@ func (b *ChatBackend) Slash(ctx context.Context, sessionID, line string) (tui.Sl
 	return resp, err
 }
 
+func (b *ChatBackend) SaveProviderCredential(ctx context.Context, providerID, key string) error {
+	if app.NormalizeProviderID(providerID) != app.ProviderOpenRouter {
+		return app.NewError(app.CategoryValidation, "unsupported_provider_auth", "provider auth is available for OpenRouter only", nil)
+	}
+	if err := providers.SaveUserCredential(key); err != nil {
+		return err
+	}
+	b.rt.Provider = nil
+	if b.rt.Process != nil {
+		b.rt.Process.Provider = nil
+	}
+	return nil
+}
+
 func (b *ChatBackend) slashResult(ctx context.Context, sessionID, line string) (tui.SlashResponse, error) {
 	var diag bytes.Buffer
 	result, err := handleSlashResult(ctx, &diag, b.rt, sessionID, line)
@@ -324,6 +338,7 @@ func toTUISlashResponse(result slashContextResult) tui.SlashResponse {
 		ActiveProfile:   result.ActiveProfile,
 		ActiveConfig:    result.ActiveConfig,
 		PendingBlocked:  result.PendingBlocked,
+		ProviderAuth:    result.ProviderAuth,
 	}
 	if result.PendingRAG != nil {
 		resp.PendingRAG = result.PendingRAG

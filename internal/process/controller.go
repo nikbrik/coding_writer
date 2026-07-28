@@ -259,7 +259,11 @@ func (c *ProcessController) RunExchange(ctx context.Context, input ExchangeInput
 			taskPtr = &virtual
 		}
 		stage = taskPtr.Stage
-		action = ResolveActionKind(input.Input, stage, taskPtr.ExpectedAction)
+		if input.RouteAuthoritative {
+			action = actionForSemanticSignal(stage, input.ActionKind, semanticSignal)
+		} else {
+			action = ResolveActionKind(input.Input, stage, taskPtr.ExpectedAction)
+		}
 	}
 	if taskPtr != nil && preflight.AutoStage != "" {
 		from := taskPtr.Stage
@@ -284,7 +288,11 @@ func (c *ProcessController) RunExchange(ctx context.Context, input ExchangeInput
 			taskPtr = &virtual
 		}
 		stage = taskPtr.Stage
-		action = ResolveActionKind(input.Input, stage, taskPtr.ExpectedAction)
+		if input.RouteAuthoritative {
+			action = actionForSemanticSignal(stage, input.ActionKind, semanticSignal)
+		} else {
+			action = ResolveActionKind(input.Input, stage, taskPtr.ExpectedAction)
+		}
 	}
 	if !input.RenderOnly {
 		if updated := c.mergeExplicitTaskMemoryFromInput(sessionID, taskPtr, input.Input, stage, action); updated != nil {

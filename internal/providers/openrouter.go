@@ -31,10 +31,15 @@ type OpenRouterProvider struct {
 	Client         *http.Client
 	APIKeyEnv      string
 	APIKeyOptional bool
+	// UseStoredCredential is enabled only for the official OpenRouter endpoint.
+	// Custom OpenAI-compatible endpoints continue to use their configured env key.
+	UseStoredCredential bool
 }
 
 func NewOpenRouterProvider(baseURL string) *OpenRouterProvider {
-	return NewOpenAICompatibleProvider(baseURL, "OPENROUTER_API_KEY", IsLocalOpenAICompatibleBaseURL(baseURL))
+	provider := NewOpenAICompatibleProvider(baseURL, "OPENROUTER_API_KEY", IsLocalOpenAICompatibleBaseURL(baseURL))
+	provider.UseStoredCredential = isOfficialOpenRouterBaseURL(provider.BaseURL)
+	return provider
 }
 
 func NewOpenAICompatibleProvider(baseURL string, apiKeyEnv string, apiKeyOptional bool) *OpenRouterProvider {
@@ -373,6 +378,13 @@ func (p *OpenRouterProvider) bearerToken() (string, bool, error) {
 	if keyEnv == "" {
 		keyEnv = "OPENROUTER_API_KEY"
 	}
+	if p.UseStoredCredential && keyEnv == "OPENROUTER_API_KEY" {
+		if key, ok, err := LoadUserCredential(); err != nil {
+			return "", false, err
+		} else if ok {
+			return key, true, nil
+		}
+	}
 	key := os.Getenv(keyEnv)
 	if key != "" {
 		return key, true, nil
@@ -381,6 +393,15 @@ func (p *OpenRouterProvider) bearerToken() (string, bool, error) {
 		return "", false, nil
 	}
 	return "", false, app.ErrorWithHint(app.CategoryProvider, "missing_api_key", keyEnv+" is required", "Set "+keyEnv+" in your shell before starting cw.", nil)
+}
+
+func isOfficialOpenRouterBaseURL(raw string) bool {
+	parsed, err := url.Parse(raw)
+	if err != nil {
+		return false
+	}
+	host := strings.ToLower(parsed.Hostname())
+	return host == "openrouter.ai" || host == "www.openrouter.ai"
 }
 
 func IsLocalOllamaBaseURL(raw string) bool {
